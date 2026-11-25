@@ -263,6 +263,7 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 
 func TestInstanceGroupServiceUpdateOnlySendsProvidedFields(t *testing.T) {
 	name := "renamed-group"
+	image := "ubuntu-24.04"
 	sshKeyIDs := []string{"key_b"}
 	tests := []struct {
 		name     string
@@ -275,7 +276,12 @@ func TestInstanceGroupServiceUpdateOnlySendsProvidedFields(t *testing.T) {
 			wantBody: `{"name":"renamed-group"}`,
 		},
 		{
-			name: "template only",
+			name:     "template image only",
+			req:      UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{Image: &image}},
+			wantBody: `{"template":{"image":"ubuntu-24.04"}}`,
+		},
+		{
+			name: "template SSH keys only",
 			req: UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{
 				SSHKeyIDs: &sshKeyIDs,
 			}},
@@ -456,6 +462,8 @@ func TestInstanceGroupValidation(t *testing.T) {
 		{"update template empty", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{}}, "template: at least one field must be set."},
 		{"update name empty", UpdateInstanceGroupRequest{Name: &empty}, "name: cannot be blank."},
 		{"update description clear", UpdateInstanceGroupRequest{Description: new(*string)}, ""},
+		{"update template image", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{Image: new("ubuntu-24.04")}}, ""},
+		{"update template image empty", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{Image: &empty}}, "template: (image: cannot be blank.)."},
 		{"update startup script clear", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{StartupScriptID: new(*string)}}, ""},
 		{"update SSH keys clear", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{SSHKeyIDs: &emptySSHKeys}}, ""},
 		{"update startup script empty", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{StartupScriptID: &emptyPointer}}, "template: (startup_script_id: cannot be blank.)."},

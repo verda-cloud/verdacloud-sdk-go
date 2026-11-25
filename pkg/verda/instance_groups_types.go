@@ -237,6 +237,7 @@ func (r UpdateInstanceGroupRequest) Validate() error {
 // UpdateInstanceGroupTemplateRequest contains mutable instance defaults.
 // Experimental: This API and its SDK types may change in backwards-incompatible ways.
 type UpdateInstanceGroupTemplateRequest struct {
+	Image *string `json:"image,omitempty"`
 	// A pointer to an empty slice clears all default SSH keys.
 	SSHKeyIDs *[]string `json:"ssh_key_ids,omitempty"`
 	// A non-nil pointer to a nil string sends null to clear the startup script.
@@ -244,11 +245,12 @@ type UpdateInstanceGroupTemplateRequest struct {
 }
 
 func (r UpdateInstanceGroupTemplateRequest) Validate() error {
-	if r.SSHKeyIDs == nil && r.StartupScriptID == nil {
+	if r.Image == nil && r.SSHKeyIDs == nil && r.StartupScriptID == nil {
 		return errors.New("at least one field must be set")
 	}
 
 	return validation.ValidateStruct(&r,
+		validation.Field(&r.Image, validation.NilOrNotEmpty),
 		validation.Field(&r.StartupScriptID, validation.NilOrNotEmpty),
 	)
 }

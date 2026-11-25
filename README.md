@@ -186,6 +186,7 @@ member, err := client.Instances.Create(ctx, verda.CreateInstanceRequest{
 })
 ```
 
+`UpdateInstanceGroupTemplateRequest` can change `Image`, `SSHKeyIDs` and `StartupScriptID`.
 `Capacity` and update `Template` objects must contain at least one field when provided. PATCH request
 fields left nil are unchanged. In update requests, a non-nil outer pointer to a nil
 string or integer sends `null` for `Description`, `Template.StartupScriptID`, `Capacity.MinSize` or
