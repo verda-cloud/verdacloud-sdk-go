@@ -477,7 +477,7 @@ usage, err := client.Inference.GetUsage(ctx, &verda.GetInferenceUsageOptions{
 limits, err := client.Inference.GetRateLimits(ctx)
 
 // API keys for inference requests (Authorization: Bearer <key>)
-key, err := client.Inference.CreateAPIKey(ctx, &verda.CreateInferenceAPIKeyRequest{Label: "my-agent"})
+key, err := client.Inference.CreateAPIKey(ctx, verda.CreateInferenceAPIKeyRequest{Label: "my-agent"})
 // key.Key is the only copy of the plaintext; store it now
 keys, err := client.Inference.ListAPIKeys(ctx) // masked
 err = client.Inference.DeleteAPIKey(ctx, key.ID)
