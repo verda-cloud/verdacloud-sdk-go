@@ -486,7 +486,7 @@ func newAPIKeyCreateClient(t *testing.T, body string) *Client {
 }
 
 func TestCreatedInferenceAPIKey_FormatRedactsKey(t *testing.T) {
-	const secret = "dcs_PLAINTEXT-SECRET"
+	const secret = "dcs_PLAINTEXT-SECRET" //nolint:gosec // G101: fake key for the redaction test
 	key := CreatedInferenceAPIKey{InferenceAPIKey: InferenceAPIKey{ID: "key_1", Label: "agent"}, Key: secret}
 
 	outputs := map[string]string{
