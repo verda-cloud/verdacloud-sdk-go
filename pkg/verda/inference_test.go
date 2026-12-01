@@ -410,7 +410,7 @@ func TestInferenceService_APIKeys(t *testing.T) {
 	})
 
 	t.Run("create returns the plaintext once", func(t *testing.T) {
-		key, err := client.Inference.CreateAPIKey(ctx, &CreateInferenceAPIKeyRequest{Label: "verda-cli opencode"})
+		key, err := client.Inference.CreateAPIKey(ctx, CreateInferenceAPIKeyRequest{Label: "verda-cli opencode"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -419,8 +419,29 @@ func TestInferenceService_APIKeys(t *testing.T) {
 		}
 	})
 
+	t.Run("create without a plaintext key fails and names the key", func(t *testing.T) {
+		_, err := newAPIKeyCreateClient(t, `{"id": "key_3", "label": "agent", "masked_key": "dcs_aaaa...bbbb", "created_at": "2026-11-30T10:00:00Z"}`).
+			Inference.CreateAPIKey(ctx, CreateInferenceAPIKeyRequest{Label: "agent"})
+		if err == nil || !strings.Contains(err.Error(), "key_3") {
+			t.Errorf("expected an error naming key_3, got %v", err)
+		}
+	})
+
+	t.Run("create keeps the plaintext when created_at is malformed", func(t *testing.T) {
+		for _, createdAt := range []string{`""`, `"yesterday"`, `null`, `42`} {
+			key, err := newAPIKeyCreateClient(t, `{"id": "key_4", "label": "agent", "masked_key": "dcs_aaaa...bbbb", "created_at": `+createdAt+`, "key": "dcs_aaaa-secret-bbbb"}`).
+				Inference.CreateAPIKey(ctx, CreateInferenceAPIKeyRequest{Label: "agent"})
+			if err != nil {
+				t.Fatalf("created_at %s: unexpected error: %v", createdAt, err)
+			}
+			if key.ID != "key_4" || key.Key != "dcs_aaaa-secret-bbbb" || !key.CreatedAt.IsZero() {
+				t.Errorf("created_at %s: unexpected key: id=%s createdAt=%v", createdAt, key.ID, key.CreatedAt)
+			}
+		}
+	})
+
 	t.Run("create validates the label", func(t *testing.T) {
-		for _, req := range []*CreateInferenceAPIKeyRequest{nil, {}, {Label: strings.Repeat("x", 129)}} {
+		for _, req := range []CreateInferenceAPIKeyRequest{{}, {Label: strings.Repeat("x", 129)}} {
 			_, err := client.Inference.CreateAPIKey(ctx, req)
 			assertRejectedBeforeRequest(t, err)
 		}
@@ -452,6 +473,18 @@ func TestInferenceService_APIKeys(t *testing.T) {
 	})
 }
 
+// newAPIKeyCreateClient returns a client whose POST /inference/api-keys answers 201 with body.
+func newAPIKeyCreateClient(t *testing.T, body string) *Client {
+	t.Helper()
+	mockServer := testutil.NewMockServer()
+	t.Cleanup(mockServer.Close)
+	mockServer.SetHandler(http.MethodPost, "/inference/api-keys", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeInferenceJSON(t, w, body)
+	})
+	return NewTestClient(t, mockServer)
+}
+
 func TestCreatedInferenceAPIKey_FormatRedactsKey(t *testing.T) {
 	const secret = "dcs_PLAINTEXT-SECRET"
 	key := CreatedInferenceAPIKey{InferenceAPIKey: InferenceAPIKey{ID: "key_1", Label: "agent"}, Key: secret}
@@ -466,6 +499,9 @@ func TestCreatedInferenceAPIKey_FormatRedactsKey(t *testing.T) {
 		"%v wrapped": fmt.Errorf("failed: %v", key).Error(),
 		"%q value":   fmt.Sprintf("%q", key),
 		"%x value":   fmt.Sprintf("%x", key),
+		"%d value":   fmt.Sprintf("%d", key),
+		"%d pointer": fmt.Sprintf("%d", &key),
+		"%d slice":   fmt.Sprintf("%d", []CreatedInferenceAPIKey{key}),
 	}
 	hexSecret := fmt.Sprintf("%x", secret)
 	for name, out := range outputs {
