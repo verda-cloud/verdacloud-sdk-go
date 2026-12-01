@@ -16,6 +16,8 @@ package verda
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/url"
 	"time"
 )
@@ -140,6 +142,63 @@ func (s *InferenceService) ListTiers(ctx context.Context) ([]InferenceTier, erro
 		return nil, err
 	}
 	return tiers, nil
+}
+
+// ListAPIKeys returns the project's inference API keys, masked.
+func (s *InferenceService) ListAPIKeys(ctx context.Context) ([]InferenceAPIKey, error) {
+	keys, _, err := getRequest[[]InferenceAPIKey](ctx, s.client, inferenceBasePath+"/api-keys")
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// CreateAPIKey creates an inference API key. The returned Key is the only
+// copy of the plaintext; the API cannot return it again. CreatedAt is zero when
+// the response's created_at cannot be parsed, so a bad timestamp does not lose the key.
+func (s *InferenceService) CreateAPIKey(ctx context.Context, req CreateInferenceAPIKeyRequest) (*CreatedInferenceAPIKey, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	resp, _, err := postRequest[createdInferenceAPIKeyResponse](ctx, s.client, inferenceBasePath+"/api-keys", req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Key == "" {
+		return nil, fmt.Errorf("inference API key %s was created, but the response has no plaintext key", resp.ID)
+	}
+	key := &CreatedInferenceAPIKey{
+		InferenceAPIKey: InferenceAPIKey{ID: resp.ID, Label: resp.Label, MaskedKey: resp.MaskedKey},
+		Key:             resp.Key,
+	}
+	// A malformed timestamp leaves CreatedAt zero rather than losing the key.
+	var createdAt time.Time
+	if err := json.Unmarshal(resp.CreatedAt, &createdAt); err == nil {
+		key.CreatedAt = createdAt
+	}
+	return key, nil
+}
+
+// createdInferenceAPIKeyResponse keeps created_at raw, so decoding it cannot fail the whole response.
+type createdInferenceAPIKeyResponse struct {
+	ID        string          `json:"id"`
+	Label     string          `json:"label"`
+	MaskedKey string          `json:"masked_key"`
+	CreatedAt json.RawMessage `json:"created_at"`
+	Key       string          `json:"key"`
+}
+
+// DeleteAPIKey deletes an inference API key; requests made with it are rejected afterwards.
+func (s *InferenceService) DeleteAPIKey(ctx context.Context, apiKeyID string) error {
+	if err := validateInferenceAPIKeyID(apiKeyID); err != nil {
+		return err
+	}
+	path, err := joinPath(inferenceBasePath+"/api-keys", "apiKeyID", apiKeyID, "")
+	if err != nil {
+		return err
+	}
+	_, err = deleteRequestAllowEmptyResponse(ctx, s.client, path)
+	return err
 }
 
 func subscriptionPath(modelCode, serviceTier string) (string, error) {
