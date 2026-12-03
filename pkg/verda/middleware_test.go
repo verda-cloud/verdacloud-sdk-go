@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -728,40 +729,121 @@ func (l *recordingLogger) Info(msg string, args ...any)  { l.record(msg, args...
 func (l *recordingLogger) Warn(msg string, args ...any)  { l.record(msg, args...) }
 func (l *recordingLogger) Error(msg string, args ...any) { l.record(msg, args...) }
 
-func TestDebugLoggingSkipsSensitivePaths(t *testing.T) {
-	const secret = "PRIVATE-KEY-MATERIAL"
+func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
+	const secret = "sensitive-value"
+	const apiError = `{"code":"invalid_request","message":"invalid input","details":"missing field"}`
+	t.Setenv("VERDA_DEBUG", "true")
+	server := testutil.NewMockServer()
+	defer server.Close()
+	server.SetHandler(http.MethodPost, "/secrets", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !strings.Contains(string(body), secret) {
+			t.Errorf("request body was not preserved: %q, %v", body, err)
+		}
+		w.Header().Set("Set-Cookie", secret)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(apiError))
+	})
+	server.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(apiError))
+	})
+	server.SetHandler(http.MethodGet, "/response", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", secret)
+		_, _ = w.Write([]byte(`{"jupyter_token":"` + secret + `","status":"running"}`))
+	})
 
-	logged := func(path string) []string {
-		logger := &recordingLogger{}
-		reqCtx := &RequestContext{Method: http.MethodGet, Path: path, Headers: make(http.Header)}
-		if err := DebugLoggingMiddleware(logger)(func(*RequestContext) error { return nil })(reqCtx); err != nil {
-			t.Fatalf("request middleware: %v", err)
+	logger := &recordingLogger{}
+	client, err := NewClient(WithBaseURL(server.URL()), WithClientID("id"), WithClientSecret("secret"), WithLogger(logger))
+	if err != nil {
+		t.Fatal(err)
+	}
+	AddDetailedDebugLogging(client)
+	if err := client.ContainerDeployments.CreateSecret(context.Background(), &CreateSecretRequest{Name: "test", Value: secret}); err == nil || !strings.Contains(err.Error(), "invalid input") {
+		t.Fatalf("expected API error, got %v", err)
+	}
+	for _, want := range []string{"Response error code: invalid_request", "Error code: invalid_request", "invalid input", "missing field"} {
+		if !strings.Contains(strings.Join(logger.lines, "\n"), want) {
+			t.Errorf("expected %q in response logs: %s", want, strings.Join(logger.lines, "\n"))
 		}
-		respCtx := &ResponseContext{StatusCode: http.StatusOK, Body: []byte(`{"kubeconfig":"` + secret + `"}`), Request: reqCtx}
-		if err := DebugResponseLoggingMiddleware(logger)(func(*ResponseContext) error { return nil })(respCtx); err != nil {
-			t.Fatalf("response middleware: %v", err)
-		}
-		return logger.lines
+	}
+	_, err = client.Instances.Create(context.Background(), CreateInstanceRequest{InstanceType: "test", Image: "test", Hostname: "test"})
+	if err == nil || !strings.Contains(err.Error(), "invalid input") {
+		t.Fatalf("expected instance API error, got %v", err)
 	}
 
-	for _, path := range []string{
-		"/oauth2/token",
-		"/mk8sclusters/FIN-03/my-cluster/kubeconfigs",
-		"/mk8sclusters/FIN-03/my-cluster/kubeconfigs/kc-1",
-		"/inference/api-keys",
-		"/inference/api-keys/key_1",
+	req, err := client.NewRequest(context.Background(), http.MethodGet, "/response?status=running", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Custom-Secret", secret)
+	if _, err := client.Do(req, nil); err != nil {
+		t.Fatal(err)
+	}
+	logs := strings.Join(logger.lines, "\n")
+	if strings.Contains(logs, secret) {
+		t.Errorf("sensitive value appeared in logs: %s", logs)
+	}
+	for _, want := range []string{"POST", "/secrets", "400", "invalid_request", "invalid input", "missing field", "status=running", `"status":"running"`, "[REDACTED]"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected %q in logs: %s", want, logs)
+		}
+	}
+}
+
+func TestRedactDebugBody(t *testing.T) {
+	const secret = "private-data"
+	for _, tc := range []struct{ path, field string }{
+		{"/secrets", "value"},
+		{"/file-secrets", "base64_content"},
+		{"/container-registry-credentials", "access_token"},
+		{"/container-registry-credentials", "service_account_key"},
+		{"/container-registry-credentials", "docker_config_json"},
+		{"/container-registry-credentials", "access_key_id"},
+		{"/container-registry-credentials", "secret_access_key"},
+		{"/container-deployments", "value_or_reference_to_secret"},
+		{"/job-deployments", "value_or_reference_to_secret"},
+		{"/instances", "jupyter_token"},
+		{"/instances", "startup_script"},
+		{"/scripts", "script"},
+		{"/mk8sclusters/loc/cluster/kubeconfigs/id", "kubeconfig"},
+		{"/inference/api-keys", "key"},
+		{"/oauth2/token", "client_secret"},
+		{"/oauth2/token", "refresh_token"},
 	} {
-		t.Run(path, func(t *testing.T) {
-			if lines := logged(path); len(lines) != 0 {
-				t.Errorf("expected nothing logged, got %q", lines)
+		t.Run(tc.path+"/"+tc.field, func(t *testing.T) {
+			body := `[{"name":"visible","nested":{"` + tc.field + `":"` + secret + `"}}]`
+			got := redactDebugBody([]byte(body), tc.path)
+			if strings.Contains(got, secret) || !strings.Contains(got, "visible") || !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("unexpected redacted body: %s", got)
 			}
 		})
 	}
-
-	t.Run("other paths are logged", func(t *testing.T) {
-		lines := strings.Join(logged("/mk8sclusters/FIN-03/my-cluster"), "\n")
-		if !strings.Contains(lines, secret) {
-			t.Errorf("expected the response body in the log, got %q", lines)
+	for _, body := range []string{secret, `{"name":"visible"}` + secret} {
+		if got := redactDebugBody([]byte(body), "/secrets"); strings.Contains(got, secret) {
+			t.Errorf("unparseable body leaked: %s", got)
 		}
-	})
+	}
+	if got := redactDebugBody([]byte(`{"key":"public-key","value":"visible"}`), "/ssh-keys"); !strings.Contains(got, "public-key") || !strings.Contains(got, "visible") {
+		t.Errorf("non-sensitive fields were redacted: %s", got)
+	}
+}
+
+func TestDebugLoggingDoesNotConsumeStreamingBody(t *testing.T) {
+	logger := &recordingLogger{}
+	req, err := http.NewRequest(http.MethodPost, "https://example.test/items", io.NopCloser(strings.NewReader(`{"name":"example"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &RequestContext{Method: req.Method, Path: req.URL.Path, Request: req}
+	err = DebugLoggingMiddleware(logger)(func(*RequestContext) error {
+		body, err := io.ReadAll(req.Body)
+		if err != nil || string(body) != `{"name":"example"}` {
+			t.Errorf("body changed: %q, %v", body, err)
+		}
+		return nil
+	})(ctx)
+	if err != nil || !strings.Contains(strings.Join(logger.lines, "\n"), "non-replayable body omitted") {
+		t.Fatalf("expected streaming body to be omitted, got %v, %v", logger.lines, err)
+	}
 }

@@ -593,14 +593,7 @@ export VERDA_DEBUG=true
 go run main.go
 ```
 
-Both methods log:
-- HTTP method, path, query params
-- Request/response headers (Authorization redacted)
-- Request/response JSON body (truncated at 1000 chars)
-- Status codes and errors
-- Token refresh calls are automatically skipped
-
-**Note**: `WithDebugLogging(true)` enables basic request timing logs. Use `AddDetailedDebugLogging()` for full request/response payloads including JSON bodies.
+Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content. `WithDebugLogging(true)` also enables basic request timing logs.
 
 Useful for debugging API issues. In production, leave it off.
 

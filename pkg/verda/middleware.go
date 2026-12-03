@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -273,6 +274,10 @@ func ResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 
 			if ctx.Error != nil {
 				logger.Debug("Response error: %v", ctx.Error)
+				var apiErr *APIError
+				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+					logger.Debug("Response error code: %s", apiErr.Code)
+				}
 			}
 
 			return next(ctx)
@@ -301,120 +306,134 @@ func CacheMiddleware() ResponseMiddleware {
 	}
 }
 
-// DebugLoggingMiddleware logs full request details - redacts auth headers and skips token endpoints
+const redacted = "[REDACTED]"
+
+// redactDebugBody removes sensitive fields before a JSON body is logged.
+func redactDebugBody(body []byte, path string) string {
+	if len(body) == 0 {
+		return "[empty]"
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return "[non-JSON body omitted]"
+	}
+	// Reject trailing data, which might otherwise be logged without redaction.
+	if decoder.Decode(new(any)) != io.EOF {
+		return "[invalid JSON body omitted]"
+	}
+	var redact func(any)
+	redact = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			for key, value := range v {
+				name := strings.ToLower(key)
+				switch {
+				case name == "client_secret", name == "refresh_token", name == "access_token",
+					name == "jupyter_token", name == "kubeconfig", name == "value_or_reference_to_secret",
+					name == "base64_content", name == "service_account_key", name == "docker_config_json",
+					name == "access_key_id", name == "secret_access_key", name == "startup_script", name == "script",
+					name == "value" && strings.HasSuffix(path, "/secrets"),
+					name == "key" && strings.Contains(path, "/inference/api-keys"):
+					v[key] = redacted
+				default:
+					redact(value)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				redact(item)
+			}
+		}
+	}
+	redact(value)
+	out, err := json.Marshal(value)
+	if err != nil {
+		return "[body omitted]"
+	}
+	if len(out) > 1000 {
+		return string(out[:1000]) + "..."
+	}
+	return string(out)
+}
+
+func logDebugHeaders(logger Logger, headers http.Header) {
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		if lower == "authorization" || lower == "proxy-authorization" || lower == "cookie" || lower == "set-cookie" || strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "api-key") {
+			logger.Info("  %s: [REDACTED]", name)
+		} else {
+			for _, value := range values {
+				logger.Info("  %s: %s", name, value)
+			}
+		}
+	}
+}
+
+// DebugLoggingMiddleware logs request details with sensitive values redacted.
 func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 	return func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
-			if isSensitivePath(ctx.Path) {
-				return next(ctx)
-			}
-
 			logger.Info("=== API Request ===")
 			logger.Info("Method: %s", ctx.Method)
 			logger.Info("Path: %s", ctx.Path)
-
 			if len(ctx.Query) > 0 {
 				logger.Info("Query Parameters: %s", ctx.Query.Encode())
 			}
-
 			logger.Info("Headers:")
-			for name, values := range ctx.Headers {
-				if name == "Authorization" {
-					logger.Info("  %s: [REDACTED]", name)
-				} else {
-					for _, value := range values {
-						logger.Info("  %s: %s", name, value)
-					}
-				}
-			}
-
-			// Log request body if present
+			logDebugHeaders(logger, ctx.Headers)
 			if ctx.Request != nil && ctx.Request.Body != nil {
-				// Read the body
-				bodyBytes, err := io.ReadAll(ctx.Request.Body)
-				if err != nil {
-					logger.Info("Request Body: [error reading body: %v]", err)
-				} else {
-					// Restore the body for the actual request
-					ctx.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-
-					if len(bodyBytes) > 0 {
-						bodyStr := string(bodyBytes)
-						if len(bodyStr) > 1000 {
-							logger.Info("Request Body (truncated): %s...", bodyStr[:1000])
-						} else {
-							logger.Info("Request Body: %s", bodyStr)
-						}
+				if ctx.Request.GetBody == nil {
+					logger.Info("Request Body: [non-replayable body omitted]")
+				} else if body, err := ctx.Request.GetBody(); err == nil {
+					data, readErr := io.ReadAll(body)
+					closeErr := body.Close()
+					if readErr == nil && closeErr == nil {
+						logger.Info("Request Body: %s", redactDebugBody(data, ctx.Path))
 					} else {
-						logger.Info("Request Body: [empty]")
+						logger.Info("Request Body: [unreadable body omitted]")
 					}
+				} else {
+					logger.Info("Request Body: [unreadable body omitted]")
 				}
 			} else {
 				logger.Info("Request Body: [none]")
 			}
-
 			return next(ctx)
 		}
 	}
 }
 
-// sensitivePaths are path fragments whose requests and responses the debug
-// logging middleware skips: token requests carry credentials, kubeconfig
-// responses carry client private keys, and creating an inference API key
-// returns its plaintext.
-var sensitivePaths = []string{"/token", "/kubeconfigs", "/inference/api-keys"}
-
-func isSensitivePath(path string) bool {
-	for _, p := range sensitivePaths {
-		if strings.Contains(path, p) {
-			return true
-		}
-	}
-	return false
-}
-
+// DebugResponseLoggingMiddleware logs response details with sensitive values redacted.
 func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 	return func(next ResponseHandler) ResponseHandler {
 		return func(ctx *ResponseContext) error {
-			if ctx.Request != nil && isSensitivePath(ctx.Request.Path) {
-				return next(ctx)
-			}
-
 			logger.Info("=== API Response ===")
 			logger.Info("Status Code: %d", ctx.StatusCode)
-
 			if ctx.Response != nil {
 				logger.Info("Response Headers:")
-				for name, values := range ctx.Response.Header {
-					for _, value := range values {
-						logger.Info("  %s: %s", name, value)
-					}
-				}
+				logDebugHeaders(logger, ctx.Response.Header)
 			}
-
-			if len(ctx.Body) > 0 {
-				bodyStr := string(ctx.Body)
-				if len(bodyStr) > 1000 {
-					logger.Info("Response Body (truncated): %s...", bodyStr[:1000])
-				} else {
-					logger.Info("Response Body: %s", bodyStr)
-				}
-			} else {
-				logger.Info("Response Body: [empty]")
+			path := ""
+			if ctx.Request != nil {
+				path = ctx.Request.Path
 			}
-
+			logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
 			if ctx.Error != nil {
 				logger.Info("Error: %v", ctx.Error)
+				var apiErr *APIError
+				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+					logger.Info("Error code: %s", apiErr.Code)
+				}
 			}
 			logger.Info("==================")
-
 			return next(ctx)
 		}
 	}
 }
 
-// AddDetailedDebugLogging adds verbose request/response debug logging to the client.
-// Call this after creating your client if you want to see full HTTP requests/responses.
+// AddDetailedDebugLogging adds verbose request/response logging with sensitive values redacted.
 func AddDetailedDebugLogging(client *Client) {
 	client.AddRequestMiddleware(DebugLoggingMiddleware(client.Logger))
 	client.AddResponseMiddleware(DebugResponseLoggingMiddleware(client.Logger))
