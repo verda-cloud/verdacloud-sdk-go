@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,49 +177,7 @@ func TestAuthService_RefreshToken(t *testing.T) {
 		}
 	})
 
-	t.Run("refresh token failure fallback", func(t *testing.T) {
-		// Create client and authenticate first
-		fallbackClient := NewTestClient(t, mockServer)
-		_, err := fallbackClient.Auth.Authenticate()
-		if err != nil {
-			t.Fatalf("authentication failed: %v", err)
-		}
-
-		// Set up mock server to fail refresh but succeed authentication
-		mockServer.SetHandler(http.MethodPost, "/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
-			if err := r.ParseForm(); err != nil { //nolint:gosec // G120: test mock server
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			if r.FormValue("grant_type") == "refresh_token" { //nolint:gosec // G120: test mock server
-				// Fail refresh
-				testutil.ErrorResponse(w, http.StatusBadRequest, "Invalid refresh token")
-				return
-			}
-			// Succeed authentication
-			response := map[string]any{
-				"access_token":  "new_access_token",
-				"refresh_token": "new_refresh_token",
-				"token_type":    "Bearer",
-				"expires_in":    3600,
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			if err := json.NewEncoder(w).Encode(response); err != nil {
-				t.Errorf("mock JSON operation failed: %v", err)
-				return
-			}
-		})
-
-		token, err := fallbackClient.Auth.RefreshToken()
-		if err != nil {
-			t.Errorf("unexpected error: %v", err)
-		}
-
-		if token == nil {
-			t.Fatal("expected token, got nil")
-		}
-	})
+	// A rejected refresh token is covered by TestAuthService_RejectedRefreshToken*
 }
 
 func TestAuthService_GetValidToken(t *testing.T) {
@@ -498,5 +458,212 @@ func TestAuthService_ConcurrentCallersShareTokenRequest(t *testing.T) {
 	}
 	if n := tokenRequests.Load(); n != 1 {
 		t.Errorf("expected 1 token request, got %d", n)
+	}
+}
+
+// dropConnection makes tokenEndpoint close the connection without a response
+const dropConnection = -1
+
+// tokenEndpoint is a fake /oauth2/token that answers each grant type with a fixed
+// status. The tokens it issues expire inside tokenExpiryMargin, so the client needs a
+// new one on every call.
+type tokenEndpoint struct {
+	t        *testing.T
+	statuses map[string]int // grant type → status or dropConnection; unlisted grants get 200
+	formOnly bool           // reject JSON requests the way staging does
+
+	mu     sync.Mutex
+	grants []string // grant types of the requests answered, in order
+}
+
+func (e *tokenEndpoint) handle(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		e.t.Errorf("read token request: %v", err)
+	}
+
+	var grant string
+	switch {
+	case r.Header.Get("Content-Type") == "application/x-www-form-urlencoded":
+		form, err := url.ParseQuery(string(body))
+		if err != nil {
+			e.t.Errorf("parse token form: %v", err)
+		}
+		grant = form.Get("grant_type")
+	case e.formOnly:
+		writeTokenEndpointError(e.t, w, http.StatusBadRequest, "grant_type not specified")
+		return
+	default:
+		var req TokenRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			e.t.Errorf("decode token request: %v", err)
+		}
+		grant = req.GrantType
+	}
+
+	e.mu.Lock()
+	e.grants = append(e.grants, grant)
+	n := len(e.grants)
+	e.mu.Unlock()
+
+	status, ok := e.statuses[grant]
+	switch {
+	case !ok || status == http.StatusOK:
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("access-%d", n),
+			"refresh_token": fmt.Sprintf("refresh-%d", n),
+			"token_type":    "Bearer",
+			"expires_in":    1,
+		}); err != nil {
+			e.t.Errorf("encode token response: %v", err)
+		}
+	case status == dropConnection:
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			e.t.Errorf("hijack token request: %v", err)
+			return
+		}
+		_ = conn.Close()
+	default:
+		writeTokenEndpointError(e.t, w, status, "token request rejected")
+	}
+}
+
+func (e *tokenEndpoint) seen() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.grants)
+}
+
+func writeTokenEndpointError(t *testing.T, w http.ResponseWriter, status int, message string) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(map[string]string{"code": "invalid_request", "message": message}); err != nil {
+		t.Errorf("encode token error: %v", err)
+	}
+}
+
+// The API stops accepting the client's refresh tokens while its client ID and secret
+// stay valid (CC-1182). Each call must sign in again instead of failing until restart.
+func TestAuthService_RejectedRefreshTokenSignsInAgain(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+	endpoint := &tokenEndpoint{t: t, statuses: map[string]int{"refresh_token": http.StatusBadRequest}}
+	mockServer.SetHandler(http.MethodPost, "/oauth2/token", endpoint.handle)
+	var bearers []string
+	mockServer.SetHandler(http.MethodGet, "/balance", func(w http.ResponseWriter, r *http.Request) {
+		bearers = append(bearers, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(Balance{Amount: 1, Currency: "usd"}); err != nil {
+			t.Errorf("encode balance: %v", err)
+		}
+	})
+	client := NewTestClient(t, mockServer)
+
+	for call := 1; call <= 3; call++ {
+		if _, err := client.Balance.Get(context.Background()); err != nil {
+			t.Fatalf("call %d: %v", call, err)
+		}
+	}
+
+	wantGrants := []string{"client_credentials", "refresh_token", "client_credentials", "refresh_token", "client_credentials"}
+	if got := endpoint.seen(); !slices.Equal(got, wantGrants) {
+		t.Errorf("token requests: got %v, want %v", got, wantGrants)
+	}
+	wantBearers := []string{"Bearer access-1", "Bearer access-3", "Bearer access-5"}
+	if !slices.Equal(bearers, wantBearers) {
+		t.Errorf("bearer tokens: got %v, want %v", bearers, wantBearers)
+	}
+}
+
+func TestAuthService_RejectedRefreshToken(t *testing.T) {
+	tests := []struct {
+		name        string
+		statuses    map[string]int
+		formOnly    bool
+		wantGrants  []string
+		wantErr     bool
+		wantStatus  int    // status of the *APIError in the error chain, 0 for none
+		wantRefresh string // refresh token stored afterwards, "" for no token
+	}{
+		{
+			name:        "400 signs in again",
+			statuses:    map[string]int{"refresh_token": http.StatusBadRequest},
+			wantGrants:  []string{"refresh_token", "client_credentials"},
+			wantRefresh: "refresh-2",
+		},
+		{
+			name:        "401 signs in again",
+			statuses:    map[string]int{"refresh_token": http.StatusUnauthorized},
+			wantGrants:  []string{"refresh_token", "client_credentials"},
+			wantRefresh: "refresh-2",
+		},
+		{
+			name:        "form-encoded endpoint signs in again",
+			statuses:    map[string]int{"refresh_token": http.StatusBadRequest},
+			formOnly:    true,
+			wantGrants:  []string{"refresh_token", "client_credentials"},
+			wantRefresh: "refresh-2",
+		},
+		{
+			name:       "failed sign-in is reported and drops the refresh token",
+			statuses:   map[string]int{"refresh_token": http.StatusBadRequest, "client_credentials": http.StatusUnauthorized},
+			wantGrants: []string{"refresh_token", "client_credentials"},
+			wantErr:    true,
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:        "server error keeps the refresh token",
+			statuses:    map[string]int{"refresh_token": http.StatusServiceUnavailable},
+			wantGrants:  []string{"refresh_token"},
+			wantErr:     true,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantRefresh: "stale-refresh",
+		},
+		{
+			name:        "dropped connection keeps the refresh token",
+			statuses:    map[string]int{"refresh_token": dropConnection},
+			wantGrants:  []string{"refresh_token"},
+			wantErr:     true,
+			wantRefresh: "stale-refresh",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockServer := testutil.NewMockServer()
+			defer mockServer.Close()
+			endpoint := &tokenEndpoint{t: t, statuses: tt.statuses, formOnly: tt.formOnly}
+			mockServer.SetHandler(http.MethodPost, "/oauth2/token", endpoint.handle)
+			client := NewTestClient(t, mockServer)
+			client.Auth.setToken(&TokenResponse{
+				AccessToken:  "stale-access",
+				RefreshToken: "stale-refresh",
+				ExpiresAt:    time.Now().Add(-time.Minute),
+			})
+
+			_, err := client.Auth.GetValidTokenContext(context.Background())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error: got %v, want error %t", err, tt.wantErr)
+			}
+			var gotStatus int
+			if apiErr := (*APIError)(nil); errors.As(err, &apiErr) {
+				gotStatus = apiErr.StatusCode
+			}
+			if gotStatus != tt.wantStatus {
+				t.Errorf("API error status: got %d, want %d (error %v)", gotStatus, tt.wantStatus, err)
+			}
+			if got := endpoint.seen(); !slices.Equal(got, tt.wantGrants) {
+				t.Errorf("token requests: got %v, want %v", got, tt.wantGrants)
+			}
+			var gotRefresh string
+			if token := client.Auth.currentToken(); token != nil {
+				gotRefresh = token.RefreshToken
+			}
+			if gotRefresh != tt.wantRefresh {
+				t.Errorf("stored refresh token: got %q, want %q", gotRefresh, tt.wantRefresh)
+			}
+		})
 	}
 }

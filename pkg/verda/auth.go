@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -106,12 +107,36 @@ func (s *AuthService) refreshWithLock(ctx context.Context) (*TokenResponse, erro
 		return s.doTokenRequest(ctx, s.clientCredentialsRequest())
 	}
 
-	return s.doTokenRequest(ctx, TokenRequest{
+	refreshed, err := s.doTokenRequest(ctx, TokenRequest{
 		GrantType:    "refresh_token",
 		RefreshToken: token.RefreshToken,
 		ClientID:     s.client.ClientID,
 		ClientSecret: s.client.ClientSecret,
 	})
+	if err == nil || !refreshTokenRejected(err) {
+		return refreshed, err
+	}
+
+	// The API no longer accepts this refresh token, but the client credentials may still
+	// be valid. Drop the token first, so that if signing in fails too, the next call signs
+	// in instead of sending the same refresh token again.
+	s.setToken(nil)
+	signedIn, signInErr := s.doTokenRequest(ctx, s.clientCredentialsRequest())
+	if signInErr != nil {
+		return nil, fmt.Errorf("refresh token rejected (%v), then signing in failed: %w", err, signInErr)
+	}
+	return signedIn, nil
+}
+
+// refreshTokenRejected reports whether the API answered a refresh request with 400 or
+// 401. Other failures, such as a canceled context, a transport error or a server error,
+// say nothing about the refresh token, so the caller keeps it.
+func refreshTokenRejected(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusUnauthorized
 }
 
 func (s *AuthService) clientCredentialsRequest() TokenRequest {
