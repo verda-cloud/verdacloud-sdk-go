@@ -389,7 +389,7 @@ type redactedCreatedInferenceAPIKey CreatedInferenceAPIKey
 
 func (k CreatedInferenceAPIKey) redacted() redactedCreatedInferenceAPIKey {
 	if k.Key != "" {
-		k.Key = "[REDACTED]"
+		k.Key = redacted
 	}
 	return redactedCreatedInferenceAPIKey(k)
 }

@@ -256,7 +256,7 @@ type redactedManagedKubernetesKubeconfig ManagedKubernetesKubeconfig
 
 func (k ManagedKubernetesKubeconfig) redacted() redactedManagedKubernetesKubeconfig {
 	if k.Kubeconfig != "" {
-		k.Kubeconfig = "[REDACTED]"
+		k.Kubeconfig = redacted
 	}
 	return redactedManagedKubernetesKubeconfig(k)
 }
