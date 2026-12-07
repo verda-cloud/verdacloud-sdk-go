@@ -64,6 +64,9 @@ type Client struct {
 	ServerlessJobs       *ServerlessJobsService
 	ManagedKubernetes    *ManagedKubernetesService
 	Inference            *InferenceService
+	// InstanceGroups manages externally controlled instance groups.
+	// Experimental: This API and its SDK types may change in backwards-incompatible ways.
+	InstanceGroups *InstanceGroupService
 }
 
 type ClientOption func(*Client)
@@ -121,6 +124,7 @@ func NewClient(options ...ClientOption) (*Client, error) {
 	client.ServerlessJobs = &ServerlessJobsService{client: client}
 	client.ManagedKubernetes = &ManagedKubernetesService{client: client}
 	client.Inference = &InferenceService{client: client}
+	client.InstanceGroups = &InstanceGroupService{client: client}
 
 	return client, nil
 }
