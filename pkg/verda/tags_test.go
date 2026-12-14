@@ -412,6 +412,81 @@ func TestCreateRequestsCarryTags(t *testing.T) {
 		}
 	})
 
+	t.Run("create instance request serializes volume tags", func(t *testing.T) {
+		body, err := json.Marshal(CreateInstanceRequest{
+			InstanceType: "1V100.6V",
+			Image:        "ubuntu-24.04",
+			Hostname:     "test",
+			OSVolume: &OSVolumeCreateRequest{
+				Name: "os",
+				Size: 50,
+				Tags: []TagRequest{{Key: "environment", Value: "production"}, {Key: "boot"}},
+			},
+			Volumes: []VolumeCreateRequest{{
+				Name: "data",
+				Size: 100,
+				Type: VolumeTypeNVMe,
+				Tags: []TagRequest{{Key: "role", Value: "data"}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(string(body), `"os_volume":{"name":"os","size":50,"tags":[{"key":"environment","value":"production"},{"key":"boot"}]}`) {
+			t.Errorf("unexpected os_volume serialization: %s", body)
+		}
+		if !strings.Contains(string(body), `"volumes":[{"size":100,"type":"NVMe","name":"data","tags":[{"key":"role","value":"data"}]}]`) {
+			t.Errorf("unexpected volumes serialization: %s", body)
+		}
+	})
+
+	t.Run("os volume tags omitted when unset", func(t *testing.T) {
+		body, err := json.Marshal(OSVolumeCreateRequest{Name: "os", Size: 50})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(string(body), "tags") {
+			t.Errorf("expected tags to be omitted when unset, got %s", body)
+		}
+	})
+
+	t.Run("create instance sends os volume tags to the API", func(t *testing.T) {
+		mockServer := testutil.NewMockServer()
+		defer mockServer.Close()
+		client := NewTestClient(t, mockServer)
+
+		var got struct {
+			OSVolume struct {
+				Tags []TagRequest `json:"tags"`
+			} `json:"os_volume"`
+		}
+		mockServer.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("failed to decode request: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"inst_1"}`))
+		})
+
+		_, err := client.Instances.Create(context.Background(), CreateInstanceRequest{
+			InstanceType: "1V100.6V",
+			Image:        "ubuntu-24.04",
+			Hostname:     "test",
+			OSVolume: &OSVolumeCreateRequest{
+				Name: "os",
+				Size: 50,
+				Tags: []TagRequest{{Key: "environment", Value: "production"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.OSVolume.Tags) != 1 || got.OSVolume.Tags[0] != (TagRequest{Key: "environment", Value: "production"}) {
+			t.Errorf("expected os_volume tags in the request, got %+v", got.OSVolume.Tags)
+		}
+	})
+
 	t.Run("tags omitted when unset", func(t *testing.T) {
 		body, err := json.Marshal(VolumeCreateRequest{Name: "v", Size: 10, Type: VolumeTypeNVMe})
 		if err != nil {

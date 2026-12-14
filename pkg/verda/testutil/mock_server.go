@@ -189,14 +189,17 @@ type CreateInstanceRequest struct {
 }
 
 type VolumeCreateRequest struct {
-	Size int    `json:"size"`
-	Type string `json:"type"`
-	Name string `json:"name"`
+	Size int          `json:"size"`
+	Type string       `json:"type"`
+	Name string       `json:"name"`
+	Tags []TagRequest `json:"tags,omitempty"`
 }
 
 type OSVolumeCreateRequest struct {
-	Size int    `json:"size"`
-	Type string `json:"type"`
+	Name              string       `json:"name"`
+	Size              int          `json:"size"`
+	OnSpotDiscontinue string       `json:"on_spot_discontinue,omitempty"`
+	Tags              []TagRequest `json:"tags,omitempty"`
 }
 
 type InstanceActionRequest struct {

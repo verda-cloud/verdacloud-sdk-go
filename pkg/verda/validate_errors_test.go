@@ -204,6 +204,18 @@ func TestValidateErrors_Instances(t *testing.T) {
 		{"create os volume spot policy invalid", with(func(r *CreateInstanceRequest) {
 			r.OSVolume = &OSVolumeCreateRequest{Name: "os", Size: 50, OnSpotDiscontinue: "explode"}
 		}), "os_volume: (on_spot_discontinue: must be a valid value.)."},
+		{"create os volume tags valid", with(func(r *CreateInstanceRequest) {
+			r.OSVolume = &OSVolumeCreateRequest{Name: "os", Size: 50, Tags: tagRequests(MaxTagsPerResource)}
+		}), ""},
+		{"create os volume too many tags", with(func(r *CreateInstanceRequest) {
+			r.OSVolume = &OSVolumeCreateRequest{Name: "os", Size: 50, Tags: tagRequests(MaxTagsPerResource + 1)}
+		}), "os_volume: (tags: the length must be no more than 10.)."},
+		{"create os volume invalid tag", with(func(r *CreateInstanceRequest) {
+			r.OSVolume = &OSVolumeCreateRequest{Name: "os", Size: 50, Tags: []TagRequest{{Value: "no-key"}}}
+		}), "os_volume: (tags: (0: (key: cannot be blank.).).)."},
+		{"create volume invalid tag", with(func(r *CreateInstanceRequest) {
+			r.Volumes = []VolumeCreateRequest{{Name: "v", Size: 1, Type: VolumeTypeHDD, Tags: []TagRequest{{Value: "no-key"}}}}
+		}), "volumes: (0: (tags: (0: (key: cannot be blank.).).).)."},
 		{"create volumes valid", with(func(r *CreateInstanceRequest) {
 			r.Volumes = []VolumeCreateRequest{{Name: "v", Size: 1, Type: VolumeTypeHDD}}
 		}), ""},
