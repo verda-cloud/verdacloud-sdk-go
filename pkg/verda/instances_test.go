@@ -15,7 +15,9 @@
 package verda
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -575,6 +577,131 @@ func TestInstanceService_Create(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestInstanceService_CreateWithLaunchSecurity(t *testing.T) {
+	block := bytes.Repeat([]byte{1}, LaunchSecurityIDBlockSize)
+	auth := bytes.Repeat([]byte{2}, LaunchSecurityIDAuthSize)
+	host := bytes.Repeat([]byte{3}, LaunchSecurityHostDataSize)
+	for _, tc := range []struct {
+		name  string
+		input *LaunchSecurity
+		want  map[string]any
+	}{
+		{"SNP", &LaunchSecurity{HostData: host, IDBlock: block, IDAuth: auth, AuthorKeyEnabled: true}, map[string]any{
+			"host_data": base64.StdEncoding.EncodeToString(host), "id_block": base64.StdEncoding.EncodeToString(block),
+			"id_auth": base64.StdEncoding.EncodeToString(auth), "author_key_enabled": true,
+		}},
+		{"TDX", &LaunchSecurity{MRConfigID: bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize)}, map[string]any{
+			"mr_config_id": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize)),
+		}},
+		{"none", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testutil.NewMockServer()
+			defer srv.Close()
+			srv.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				got, present := body["launch_security"]
+				if present != (tc.want != nil) || (present && !reflect.DeepEqual(got, tc.want)) {
+					t.Errorf("launch_security = %v, want %v", got, tc.want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"inst_cc","hostname":"cc"}`))
+			})
+			c := NewTestClient(t, srv)
+			instance, err := c.Instances.Create(context.Background(), CreateInstanceRequest{
+				InstanceType: "8B300.240V.CC", Image: "ubuntu-24.04", Hostname: "cc", LaunchSecurity: tc.input,
+			})
+			if err != nil || instance.ID != "inst_cc" {
+				t.Fatalf("create failed: %v (%v)", err, instance)
+			}
+		})
+	}
+}
+
+func TestLaunchSecurityValidation(t *testing.T) {
+	block := make([]byte, LaunchSecurityIDBlockSize)
+	auth := make([]byte, LaunchSecurityIDAuthSize)
+	mr := make([]byte, LaunchSecurityTDXMRSize)
+	for _, tc := range []struct {
+		name    string
+		input   LaunchSecurity
+		wantErr string
+	}{
+		{"host data", LaunchSecurity{HostData: make([]byte, LaunchSecurityHostDataSize)}, ""},
+		{"ID block pair", LaunchSecurity{IDBlock: block, IDAuth: auth, AuthorKeyEnabled: true}, ""},
+		{"TDX", LaunchSecurity{MRConfigID: mr, MROwner: mr, MROwnerConfig: mr}, ""},
+		{"nothing set", LaunchSecurity{}, "no inputs set"},
+		{"empty host data", LaunchSecurity{HostData: []byte{}}, "host_data: the length must be exactly 32"},
+		{"empty ID block pair", LaunchSecurity{IDBlock: []byte{}, IDAuth: []byte{}}, "id_block: the length must be exactly 96"},
+		{"empty MR", LaunchSecurity{MRConfigID: mr, MROwner: []byte{}}, "mr_owner: the length must be exactly 48"},
+		{"host data size", LaunchSecurity{HostData: make([]byte, 31)}, "host_data: the length must be exactly 32"},
+		{"ID auth size", LaunchSecurity{IDBlock: block, IDAuth: auth[:10]}, "id_auth: the length must be exactly 4096"},
+		{"MR size", LaunchSecurity{MROwner: mr[:47]}, "mr_owner: the length must be exactly 48"},
+		{"block without auth", LaunchSecurity{IDBlock: block}, "set together"},
+		{"auth without block", LaunchSecurity{IDAuth: auth}, "set together"},
+		{"author key alone", LaunchSecurity{AuthorKeyEnabled: true}, "requires id_block and id_auth"},
+		{"mixed vendors", LaunchSecurity{HostData: make([]byte, LaunchSecurityHostDataSize), MROwner: mr}, "cannot be combined"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := CreateInstanceRequest{InstanceType: "8B300.240V.CC", Image: "ubuntu-24.04", Hostname: "cc", LaunchSecurity: &tc.input}
+			err := req.Validate()
+			if (tc.wantErr != "") != (err != nil) || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	t.Run("invalid input never reaches the API", func(t *testing.T) {
+		srv := testutil.NewMockServer()
+		defer srv.Close()
+		srv.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, _ *http.Request) {
+			t.Errorf("an invalid request reached the server")
+			w.WriteHeader(http.StatusBadRequest)
+		})
+		c := NewTestClient(t, srv)
+		_, err := c.Instances.Create(context.Background(), CreateInstanceRequest{
+			InstanceType: "8B300.240V.CC", Image: "ubuntu-24.04", Hostname: "cc",
+			LaunchSecurity: &LaunchSecurity{IDBlock: []byte{}, IDAuth: []byte{}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "id_block: the length must be exactly 96") {
+			t.Fatalf("expected a validation error, got %v", err)
+		}
+	})
+}
+
+func TestInstanceService_CreateFailureDoesNotLogLaunchInputs(t *testing.T) {
+	host := bytes.Repeat([]byte{7}, LaunchSecurityHostDataSize)
+	encoded := base64.StdEncoding.EncodeToString(host)
+	srv := testutil.NewMockServer()
+	defer srv.Close()
+	srv.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"launch_security rejected","host_data":"` + encoded + `"}`))
+	})
+	c := NewTestClient(t, srv)
+	logger := &recordingLogger{}
+	c.Logger = logger
+	c.Middleware = NewDefaultMiddlewareWithUserAgent(logger, c.UserAgent)
+	_, err := c.Instances.Create(context.Background(), CreateInstanceRequest{
+		InstanceType: "8B300.240V.CC", Image: "ubuntu-24.04", Hostname: "cc", LaunchSecurity: &LaunchSecurity{HostData: host},
+	})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected a 400 API error, got %v", err)
+	}
+	logged := strings.Join(logger.lines, "\n")
+	if strings.Contains(logged, encoded) {
+		t.Fatalf("launch input leaked into the debug log:\n%s", logged)
+	}
+	if !strings.Contains(logged, "status 400") {
+		t.Fatalf("expected the failure status in the debug log, got:\n%s", logged)
+	}
 }
 
 func TestInstanceService_CreateInInstanceGroup(t *testing.T) {

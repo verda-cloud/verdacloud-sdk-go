@@ -137,6 +137,84 @@ type CreateInstanceRequest struct {
 	PublicIP  *IPAllocation `json:"public_ip,omitempty"`
 	// Tags are key-value tags applied to the new instance. Maximum 10.
 	Tags []TagRequest `json:"tags,omitempty"`
+	// LaunchSecurity carries customer launch inputs. Confidential-compute
+	// instance types only: the API rejects it for other types and for the
+	// wrong CPU vendor.
+	LaunchSecurity *LaunchSecurity `json:"launch_security,omitempty"`
+}
+
+// Exact decoded sizes of the LaunchSecurity fields; the firmware rejects any other size.
+const (
+	LaunchSecurityHostDataSize = 32
+	LaunchSecurityIDBlockSize  = 96
+	LaunchSecurityIDAuthSize   = 4096
+	LaunchSecurityTDXMRSize    = 48
+)
+
+// LaunchSecurity holds the launch inputs of a confidential-compute instance.
+// Each byte slice is sent as standard base64.
+//
+// AMD SEV-SNP: HostData is copied unchanged into every attestation report.
+// IDBlock and IDAuth, always together, make the firmware refuse a launch whose
+// measurement or policy differs from the signed block; AuthorKeyEnabled also
+// verifies the author key signature carried in IDAuth.
+//
+// Intel TDX: MRConfigID, MROwner and MROwnerConfig are reflected in the TD
+// report. SNP and TDX fields cannot be combined.
+type LaunchSecurity struct {
+	HostData         []byte `json:"host_data,omitempty"`
+	IDBlock          []byte `json:"id_block,omitempty"`
+	IDAuth           []byte `json:"id_auth,omitempty"`
+	AuthorKeyEnabled bool   `json:"author_key_enabled,omitempty"`
+	MRConfigID       []byte `json:"mr_config_id,omitempty"`
+	MROwner          []byte `json:"mr_owner,omitempty"`
+	MROwnerConfig    []byte `json:"mr_owner_config,omitempty"`
+}
+
+// exactBytes accepts a nil slice (field omitted) and rejects any supplied
+// slice of another length, including an empty one: an empty file must not
+// silently drop the launch constraint the caller intended.
+func exactBytes(size int) validation.Rule {
+	return validation.By(func(value any) error {
+		b, _ := value.([]byte)
+		if b == nil {
+			return nil
+		}
+		if len(b) != size {
+			return fmt.Errorf("the length must be exactly %d", size)
+		}
+		return nil
+	})
+}
+
+// Validate validates the LaunchSecurity fields
+func (s LaunchSecurity) Validate() error {
+	err := validation.ValidateStruct(&s,
+		validation.Field(&s.HostData, exactBytes(LaunchSecurityHostDataSize)),
+		validation.Field(&s.IDBlock, exactBytes(LaunchSecurityIDBlockSize)),
+		validation.Field(&s.IDAuth, exactBytes(LaunchSecurityIDAuthSize)),
+		validation.Field(&s.MRConfigID, exactBytes(LaunchSecurityTDXMRSize)),
+		validation.Field(&s.MROwner, exactBytes(LaunchSecurityTDXMRSize)),
+		validation.Field(&s.MROwnerConfig, exactBytes(LaunchSecurityTDXMRSize)),
+	)
+	if err != nil {
+		return err
+	}
+	snp := s.HostData != nil || s.IDBlock != nil || s.IDAuth != nil
+	tdx := s.MRConfigID != nil || s.MROwner != nil || s.MROwnerConfig != nil
+	if !snp && !tdx && !s.AuthorKeyEnabled {
+		return errors.New("launch_security has no inputs set")
+	}
+	if (s.IDBlock == nil) != (s.IDAuth == nil) {
+		return errors.New("id_block and id_auth must be set together")
+	}
+	if s.AuthorKeyEnabled && s.IDAuth == nil {
+		return errors.New("author_key_enabled requires id_block and id_auth")
+	}
+	if snp && tdx {
+		return errors.New("AMD SEV-SNP and Intel TDX launch inputs cannot be combined")
+	}
+	return nil
 }
 
 // OSVolumeCreateRequest represents OS volume configuration
@@ -227,6 +305,7 @@ func (r CreateInstanceRequest) Validate() error {
 		validation.Field(&r.OSVolume),
 		validation.Field(&r.Volumes),
 		validation.Field(&r.Tags, validation.Length(0, MaxTagsPerResource)),
+		validation.Field(&r.LaunchSecurity),
 	)
 	if err != nil {
 		return err

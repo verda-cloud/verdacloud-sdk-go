@@ -103,7 +103,8 @@ func (s *InstanceService) createWithPlainTextResponse(ctx context.Context, req C
 		if err != nil {
 			return nil, err
 		}
-		s.client.Logger.Debug("Instance creation failed with status %d: %s", resp.StatusCode, string(body))
+		// The body can echo the request, launch_security included; the middleware already logs it redacted.
+		s.client.Logger.Debug("Instance creation failed with status %d", resp.StatusCode)
 
 		return nil, parseAPIError(resp.StatusCode, body)
 	}
