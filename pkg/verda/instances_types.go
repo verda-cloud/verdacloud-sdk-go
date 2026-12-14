@@ -144,6 +144,8 @@ type OSVolumeCreateRequest struct {
 	Name              string `json:"name"`
 	Size              int    `json:"size"`
 	OnSpotDiscontinue string `json:"on_spot_discontinue,omitempty"`
+	// Tags are key-value tags applied to the new OS volume. Maximum 10.
+	Tags []TagRequest `json:"tags,omitempty"`
 }
 
 // InstanceActionRequest represents an action to perform on instances.
@@ -303,6 +305,7 @@ func (r OSVolumeCreateRequest) Validate() error {
 		validation.Field(&r.Size, validation.Required, validation.Min(1)),
 		validation.Field(&r.OnSpotDiscontinue,
 			validation.In("keep_detached", "move_to_trash", "delete_permanently")),
+		validation.Field(&r.Tags, validation.Length(0, MaxTagsPerResource)),
 	)
 }
 

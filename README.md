@@ -236,6 +236,18 @@ instance, err := client.Instances.Create(ctx, verda.CreateInstanceRequest{
         {Key: "environment", Value: "production"},
         {Key: "benchmark"}, // freeform tag, no value
     },
+    // Volumes created with the instance take their own tags
+    OSVolume: &verda.OSVolumeCreateRequest{
+        Name: "my-instance-os",
+        Size: 100,
+        Tags: []verda.TagRequest{{Key: "environment", Value: "production"}},
+    },
+    Volumes: []verda.VolumeCreateRequest{{
+        Name: "my-instance-data",
+        Size: 500,
+        Type: verda.VolumeTypeNVMe,
+        Tags: []verda.TagRequest{{Key: "role", Value: "data"}},
+    }},
 })
 
 // Add a tag to an existing resource

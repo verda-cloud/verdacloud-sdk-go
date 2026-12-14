@@ -29,12 +29,8 @@ type VolumeCreateRequest struct {
 	OnSpotDiscontinue string   `json:"on_spot_discontinue,omitempty"`
 	InstanceID        string   `json:"instance_id,omitempty"`
 	InstanceIDs       []string `json:"instance_ids,omitempty"`
-	// Tags are key-value tags applied to the new volume. Maximum 10.
-	//
-	// Only honoured when creating a volume directly via CreateVolume. This type is
-	// also reused for volumes nested inside CreateInstanceRequest, where the API
-	// does not accept tags — tag those volumes with AddTag after the instance is
-	// created.
+	// Tags are key-value tags applied to the new volume, also when it is created
+	// as part of CreateInstanceRequest. Maximum 10.
 	Tags []TagRequest `json:"tags,omitempty"`
 }
 

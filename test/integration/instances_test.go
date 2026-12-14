@@ -288,6 +288,124 @@ func TestInstanceCRUDIntegration(t *testing.T) {
 	t.Log("✅ Instance CRUD test complete - cleanup will run in defer")
 }
 
+// TestInstanceCreateVolumeTagsIntegration checks that tags sent for the OS volume
+// and an extra data volume in the create-instance request end up on those volumes.
+func TestInstanceCreateVolumeTagsIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	client := getTestClient(t)
+	ctx := context.Background()
+
+	availableInstance, ok := FindAvailableInstanceType(ctx, t, client, PreferredInstanceType)
+	if !ok {
+		t.Skip("⏭️  SKIPPING: No instance types available at any location")
+	}
+	image, err := findInstanceImage(ctx, client, availableInstance.InstanceType)
+	if err != nil {
+		t.Fatalf("Failed to select instance image: %v", err)
+	}
+
+	sshKeyID := createTestSSHKey(t, client)
+	t.Cleanup(func() {
+		if err := client.SSHKeys.DeleteSSHKey(context.Background(), sshKeyID); err != nil {
+			t.Logf("⚠️  Failed to delete SSH key: %v", err)
+		}
+	})
+
+	instance, err := client.Instances.Create(ctx, verda.CreateInstanceRequest{
+		InstanceType: availableInstance.InstanceType,
+		Image:        image,
+		SSHKeyIDs:    []string{sshKeyID},
+		LocationCode: availableInstance.Location,
+		Hostname:     "integration-test-volume-tags",
+		Description:  "Integration test instance - safe to delete",
+		OSVolume: &verda.OSVolumeCreateRequest{
+			Name: generateRandomName("integration-test-os"),
+			Size: 100,
+			Tags: []verda.TagRequest{{Key: "created-by", Value: "sdk-integration-test"}, {Key: "os-volume"}},
+		},
+		Volumes: []verda.VolumeCreateRequest{{
+			Name: generateRandomName("integration-test-data"),
+			Size: 50,
+			Type: verda.VolumeTypeNVMe,
+			Tags: []verda.TagRequest{{Key: "created-by", Value: "sdk-integration-test"}, {Key: "data-volume"}},
+		}},
+	})
+	if err != nil {
+		if apiErr, ok := err.(*verda.APIError); ok {
+			if apiErr.StatusCode >= 500 {
+				t.Skipf("⏭️  Server error (%d): %v", apiErr.StatusCode, err)
+			}
+			if apiErr.StatusCode == 400 && (strings.Contains(apiErr.Message, "limit exceeded") || strings.Contains(apiErr.Message, "quota")) {
+				t.Skipf("⏭️  Quota exceeded: %v", err)
+			}
+		}
+		t.Fatalf("❌ Failed to create instance: %v", err)
+	}
+	instanceID := instance.ID
+	t.Logf("✅ Created instance %s", instanceID)
+
+	var osVolumeID string
+	var dataVolumeIDs []string
+	t.Cleanup(func() {
+		cleanupInstance(t, client, instanceID)
+		for _, id := range dataVolumeIDs {
+			if err := client.Volumes.DeleteVolume(context.Background(), id, true); err != nil {
+				t.Logf("⚠️  Failed to delete data volume %s: %v", id, err)
+			}
+		}
+	})
+
+	done, err := pollUntil(ctx, 2*time.Minute, 5*time.Second, func() (bool, error) {
+		inst, err := client.Instances.GetByID(ctx, instanceID)
+		if err != nil {
+			return false, err
+		}
+		if inst.OSVolumeID == nil || *inst.OSVolumeID == "" {
+			return false, nil
+		}
+		osVolumeID = *inst.OSVolumeID
+		dataVolumeIDs = dataVolumeIDs[:0]
+		for _, id := range inst.VolumeIDs {
+			if id != osVolumeID {
+				dataVolumeIDs = append(dataVolumeIDs, id)
+			}
+		}
+		return len(dataVolumeIDs) > 0, nil
+	})
+	if err != nil {
+		t.Fatalf("❌ Failed to read instance volumes: %v", err)
+	}
+	if !done {
+		t.Fatalf("❌ Instance %s did not report its OS and data volumes in time", instanceID)
+	}
+
+	t.Run("os volume carries its creation tags", func(t *testing.T) {
+		volume, err := client.Volumes.GetVolume(ctx, osVolumeID)
+		if err != nil {
+			t.Fatalf("failed to get OS volume: %v", err)
+		}
+		if !hasTag(volume.Tags, "created-by", "sdk-integration-test") || !hasTag(volume.Tags, "os-volume", "") {
+			t.Errorf("expected creation tags on the OS volume, got %+v", volume.Tags)
+		}
+		if hasTag(volume.Tags, "data-volume", "") {
+			t.Errorf("data volume tag leaked onto the OS volume: %+v", volume.Tags)
+		}
+	})
+
+	t.Run("data volume carries its creation tags", func(t *testing.T) {
+		volume, err := client.Volumes.GetVolume(ctx, dataVolumeIDs[0])
+		if err != nil {
+			t.Fatalf("failed to get data volume: %v", err)
+		}
+		if !hasTag(volume.Tags, "created-by", "sdk-integration-test") || !hasTag(volume.Tags, "data-volume", "") {
+			t.Errorf("expected creation tags on the data volume, got %+v", volume.Tags)
+		}
+	})
+}
+
 // ============================================================================
 // OTHER INSTANCE TESTS
 // ============================================================================
