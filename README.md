@@ -159,9 +159,14 @@ group, err := client.InstanceGroups.Create(ctx, verda.CreateInstanceGroupRequest
         MinSize: &minSizePointer,
         MaxSize: &maxSizePointer,
     },
+    // Instances created in the group, and their OS volumes, inherit these tags
+    Tags: []verda.TagRequest{{Key: "environment", Value: "production"}},
 })
 
-groups, err := client.InstanceGroups.List(ctx)
+groups, err := client.InstanceGroups.List(ctx, nil)
+groups, err = client.InstanceGroups.List(ctx, &verda.ListInstanceGroupsOptions{
+    Tags: []verda.TagFilter{{Key: "environment", Value: "production"}},
+})
 group, err = client.InstanceGroups.GetByID(ctx, group.ID)
 
 newName := "worker-pool-updated"
@@ -169,6 +174,7 @@ maxSize = 4
 group, err = client.InstanceGroups.Update(ctx, group.ID, verda.UpdateInstanceGroupRequest{
     Name:     &newName,
     Capacity: &verda.InstanceGroupCapacityRequest{MaxSize: &maxSizePointer},
+    Tags:     &[]verda.TagRequest{}, // replaces the full tag set; empty removes all tags
 })
 
 err = client.InstanceGroups.Delete(ctx, group.ID)
@@ -222,7 +228,7 @@ volume, err := client.Volumes.GetByID(ctx, "volume_id")
 
 ### Tags
 
-Instances, volumes and clusters can carry up to 10 key-value tags each. Keys are lowercased by the
+Instances, volumes, clusters and instance groups can carry up to 10 key-value tags each. Keys are lowercased by the
 API, and a tag with no value is a "freeform" tag.
 
 ```go
@@ -256,9 +262,10 @@ tag, err := client.Instances.AddTag(ctx, instance.ID, verda.TagRequest{
     Value: "platform",
 })
 
-// The same methods exist on volumes and clusters
+// The same methods exist on volumes, clusters and instance groups
 _, err = client.Volumes.AddTag(ctx, volumeID, verda.TagRequest{Key: "environment", Value: "test"})
 _, err = client.Clusters.AddTag(ctx, clusterID, verda.TagRequest{Key: "environment", Value: "test"})
+_, err = client.InstanceGroups.AddTag(ctx, groupID, verda.TagRequest{Key: "environment", Value: "test"})
 
 // Remove a tag by key
 err = client.Instances.DeleteTag(ctx, instance.ID, "team")

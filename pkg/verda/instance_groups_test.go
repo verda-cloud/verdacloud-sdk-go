@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -58,6 +59,10 @@ const testInstanceGroupResponseJSON = `{
 	],
 	"instances": [
 		{"id": "instance_123", "hostname": "worker-1", "status": "running", "on_reserved": true}
+	],
+	"tags": [
+		{"id": "tag_env", "key": "environment", "value": "production"},
+		{"id": "tag_bench", "key": "benchmark", "value": ""}
 	],
 	"created_at": "2026-08-12T10:00:00Z",
 	"updated_at": "2026-08-12T11:00:00Z",
@@ -108,6 +113,10 @@ func checkTestInstanceGroup(t *testing.T, group *InstanceGroup) {
 	if len(group.Instances) != 1 || group.Instances[0].ID != "instance_123" || group.Instances[0].Hostname != "worker-1" || group.Instances[0].Status != StatusRunning || !group.Instances[0].OnReserved {
 		t.Errorf("unexpected instances: %+v", group.Instances)
 	}
+	wantTags := []Tag{{ID: "tag_env", Key: "environment", Value: "production"}, {ID: "tag_bench", Key: "benchmark"}}
+	if !reflect.DeepEqual(group.Tags, wantTags) {
+		t.Errorf("tags = %+v, want %+v", group.Tags, wantTags)
+	}
 	if !group.CreatedAt.Equal(time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)) || !group.UpdatedAt.Equal(time.Date(2026, 8, 12, 11, 0, 0, 0, time.UTC)) {
 		t.Errorf("unexpected timestamps: %s, %s", group.CreatedAt, group.UpdatedAt)
 	}
@@ -157,6 +166,10 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 			"interconnect":  map[string]any{"type": "NONE"},
 			"template":      map[string]any{"image": "ubuntu-24.04", "os_volume": map[string]any{"size": float64(200)}},
 			"capacity":      map[string]any{"reserved": float64(0), "min_size": float64(0), "max_size": float64(5), "enforce_max_size": false},
+			"tags": []any{
+				map[string]any{"key": "environment", "value": "production"},
+				map[string]any{"key": "benchmark"},
+			},
 		}
 		if !reflect.DeepEqual(body, want) {
 			t.Errorf("create body = %#v, want %#v", body, want)
@@ -181,6 +194,7 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 				"max_size":         float64(10),
 				"enforce_max_size": false,
 			},
+			"tags": []any{map[string]any{"key": "team", "value": "ml"}},
 		}
 		if !reflect.DeepEqual(body, want) {
 			t.Errorf("update body = %#v, want %#v", body, want)
@@ -191,7 +205,7 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	groups, err := client.InstanceGroups.List(ctx)
+	groups, err := client.InstanceGroups.List(ctx, nil)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -227,6 +241,7 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 			MaxSize:        &maxSizePointer,
 			EnforceMaxSize: &enforceMaxSize,
 		},
+		Tags: []TagRequest{{Key: "environment", Value: "production"}, {Key: "benchmark"}},
 	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -250,6 +265,7 @@ func TestInstanceGroupServiceCRUD(t *testing.T) {
 			MaxSize:        &maxSizePointer,
 			EnforceMaxSize: &enforceMaxSize,
 		},
+		Tags: &[]TagRequest{{Key: "team", Value: "ml"}},
 	})
 	if err != nil {
 		t.Fatalf("Update: %v", err)
@@ -265,6 +281,7 @@ func TestInstanceGroupServiceUpdateOnlySendsProvidedFields(t *testing.T) {
 	name := "renamed-group"
 	image := "ubuntu-24.04"
 	sshKeyIDs := []string{"key_b"}
+	noTags := []TagRequest{}
 	tests := []struct {
 		name     string
 		req      UpdateInstanceGroupRequest
@@ -286,6 +303,11 @@ func TestInstanceGroupServiceUpdateOnlySendsProvidedFields(t *testing.T) {
 				SSHKeyIDs: &sshKeyIDs,
 			}},
 			wantBody: `{"template":{"ssh_key_ids":["key_b"]}}`,
+		},
+		{
+			name:     "tags cleared",
+			req:      UpdateInstanceGroupRequest{Tags: &noTags},
+			wantBody: `{"tags":[]}`,
 		},
 	}
 
@@ -415,8 +437,28 @@ func TestInstanceGroupValidation(t *testing.T) {
 	disabled := false
 	emptySSHKeys := []string{}
 
+	tooManyTags := make([]TagRequest, MaxTagsPerResource+1)
+	for i := range tooManyTags {
+		tooManyTags[i] = TagRequest{Key: fmt.Sprintf("key-%d", i)}
+	}
+	emptyTags := []TagRequest{}
+	badKeyTags := []TagRequest{{Key: ".."}}
+
 	runValidateCases(t, []validateCase{
 		{"create valid", valid, ""},
+		{"create tags", with(func(r *CreateInstanceGroupRequest) {
+			r.Tags = []TagRequest{{Key: "environment", Value: "production"}, {Key: "benchmark"}}
+		}), ""},
+		{"create too many tags", with(func(r *CreateInstanceGroupRequest) { r.Tags = tooManyTags }), "tags: the length must be no more than 10."},
+		{"create tag key empty", with(func(r *CreateInstanceGroupRequest) { r.Tags = []TagRequest{{Value: "v"}} }), "tags: (0: (key: cannot be blank.).)."},
+		{"create tag key too long", with(func(r *CreateInstanceGroupRequest) {
+			r.Tags = []TagRequest{{Key: strings.Repeat("k", TagKeyMaxLength+1)}}
+		}), "tags: (0: (key: the length must be no more than 63.).)."},
+		{"update tags clear", UpdateInstanceGroupRequest{Tags: &emptyTags}, ""},
+		{"update too many tags", UpdateInstanceGroupRequest{Tags: &tooManyTags}, "tags: the length must be no more than 10."},
+		{"update tag key dot segment", UpdateInstanceGroupRequest{Tags: &badKeyTags}, `tags: (0: (key: must not be "..".).).`},
+		{"list options tags", ListInstanceGroupsOptions{Tags: []TagFilter{{Key: "environment", Value: "production"}}}, ""},
+		{"list options tag key with equals", ListInstanceGroupsOptions{Tags: []TagFilter{{Key: "a=b"}}}, `Tags: (0: (Key: must not contain '=', got "a=b".).).`},
 		{"create empty", CreateInstanceGroupRequest{}, "instance_type: cannot be blank; location_code: cannot be blank; name: cannot be blank; template: (image: cannot be blank.)."},
 		{"create name too long", with(func(r *CreateInstanceGroupRequest) { r.Name = strings.Repeat("n", 65) }), "name: the length must be no more than 64."},
 		{"create description too long", with(func(r *CreateInstanceGroupRequest) {
@@ -468,4 +510,115 @@ func TestInstanceGroupValidation(t *testing.T) {
 		{"update SSH keys clear", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{SSHKeyIDs: &emptySSHKeys}}, ""},
 		{"update startup script empty", UpdateInstanceGroupRequest{Template: &UpdateInstanceGroupTemplateRequest{StartupScriptID: &emptyPointer}}, "template: (startup_script_id: cannot be blank.)."},
 	})
+}
+
+func TestInstanceGroupServiceListTagFilters(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+	client := NewTestClient(t, mockServer)
+
+	var gotQuery string
+	mockServer.SetHandler(http.MethodGet, instanceGroupsBasePath, func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		writeTestInstanceGroupResponse(t, w, http.StatusOK, "["+testInstanceGroupResponseJSON+"]")
+	})
+
+	for _, test := range []struct {
+		name      string
+		opts      *ListInstanceGroupsOptions
+		wantQuery string
+	}{
+		{"nil options", nil, ""},
+		{"empty options", &ListInstanceGroupsOptions{}, ""},
+		{"tag filters", &ListInstanceGroupsOptions{Tags: []TagFilter{{Key: "benchmark"}, {Key: "environment", Value: "production"}}}, "tag=benchmark&tag=environment%3Dproduction"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gotQuery = "unset"
+			groups, err := client.InstanceGroups.List(t.Context(), test.opts)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(groups) != 1 {
+				t.Fatalf("List returned %d groups, want 1", len(groups))
+			}
+			if gotQuery != test.wantQuery {
+				t.Errorf("query = %q, want %q", gotQuery, test.wantQuery)
+			}
+		})
+	}
+
+	gotQuery = "unset"
+	if _, err := client.InstanceGroups.List(t.Context(), &ListInstanceGroupsOptions{Tags: []TagFilter{{Key: "a=b"}}}); err == nil {
+		t.Error("List with an ambiguous tag filter succeeded, want validation error")
+	}
+	if gotQuery != "unset" {
+		t.Error("invalid List options reached HTTP")
+	}
+}
+
+func TestInstanceGroupServiceTags(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+	client := NewTestClient(t, mockServer)
+
+	mockServer.SetHandler(http.MethodPost, instanceGroupsBasePath+"/group_123/tags", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read add tag request: %v", err)
+		}
+		if string(body) != `{"key":"environment","value":"production"}` {
+			t.Errorf("add tag body = %s", body)
+		}
+		writeTestInstanceGroupResponse(t, w, http.StatusCreated, `{"id":"tag_env","key":"environment","value":"production"}`)
+	})
+	var deletedPath string
+	mockServer.SetHandler(http.MethodDelete, instanceGroupsBasePath+"/group_123/tags/environment", func(w http.ResponseWriter, r *http.Request) {
+		deletedPath = r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	tag, err := client.InstanceGroups.AddTag(t.Context(), "group_123", TagRequest{Key: "environment", Value: "production"})
+	if err != nil {
+		t.Fatalf("AddTag: %v", err)
+	}
+	if *tag != (Tag{ID: "tag_env", Key: "environment", Value: "production"}) {
+		t.Errorf("tag = %+v", tag)
+	}
+
+	if err := client.InstanceGroups.DeleteTag(t.Context(), "group_123", "environment"); err != nil {
+		t.Fatalf("DeleteTag: %v", err)
+	}
+	if deletedPath != instanceGroupsBasePath+"/group_123/tags/environment" {
+		t.Errorf("delete path = %q", deletedPath)
+	}
+}
+
+func TestInstanceGroupServiceTagsRejectInvalidInput(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+	client := NewTestClient(t, mockServer)
+
+	var requests atomic.Int32
+	mockServer.SetHandler(http.MethodPost, instanceGroupsBasePath+"/group_123/tags", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		testutil.ErrorResponse(w, http.StatusInternalServerError, "unexpected request")
+	})
+
+	if _, err := client.InstanceGroups.AddTag(t.Context(), "", TagRequest{Key: "k"}); err == nil {
+		t.Error("AddTag with an empty group ID succeeded")
+	}
+	if _, err := client.InstanceGroups.AddTag(t.Context(), "group_123", TagRequest{}); err == nil {
+		t.Error("AddTag with an empty key succeeded")
+	}
+	if err := client.InstanceGroups.DeleteTag(t.Context(), "", "k"); err == nil {
+		t.Error("DeleteTag with an empty group ID succeeded")
+	}
+	for _, key := range []string{"", ".", ".."} {
+		if err := client.InstanceGroups.DeleteTag(t.Context(), "group_123", key); err == nil {
+			t.Errorf("DeleteTag with key %q succeeded", key)
+		}
+	}
+	if got := requests.Load(); got != 0 {
+		t.Errorf("invalid requests reached HTTP %d times, want 0", got)
+	}
 }

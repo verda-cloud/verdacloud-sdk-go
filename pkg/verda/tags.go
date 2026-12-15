@@ -20,7 +20,7 @@ import (
 )
 
 // addResourceTag adds a single tag to the resource at basePath/resourceID.
-// Shared by the instance, volume and cluster tag endpoints, which are identical
+// Shared by the instance, volume, cluster and instance group tag endpoints, which are identical
 // apart from their base path.
 func addResourceTag(ctx context.Context, client *Client, basePath, resourceID string, req TagRequest) (*Tag, error) {
 	if resourceID == "" {
