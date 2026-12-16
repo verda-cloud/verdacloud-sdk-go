@@ -63,6 +63,7 @@ type InstanceGroup struct {
 	Capacity     InstanceGroupCapacity      `json:"capacity"`
 	Reservations []InstanceGroupReservation `json:"reservations"`
 	Instances    []InstanceGroupInstance    `json:"instances"`
+	Tags         []Tag                      `json:"tags"`
 	CreatedAt    time.Time                  `json:"created_at"`
 	UpdatedAt    time.Time                  `json:"updated_at"`
 	DeletedAt    *time.Time                 `json:"deleted_at"`
@@ -123,6 +124,19 @@ type InstanceGroupInstance struct {
 	OnReserved bool   `json:"on_reserved"`
 }
 
+// ListInstanceGroupsOptions filters the groups returned by InstanceGroupService.List.
+// Experimental: This API and its SDK types may change in backwards-incompatible ways.
+type ListInstanceGroupsOptions struct {
+	// Tags limits results to groups carrying every listed tag. Optional.
+	Tags []TagFilter
+}
+
+func (opts ListInstanceGroupsOptions) Validate() error {
+	return validation.ValidateStruct(&opts,
+		validation.Field(&opts.Tags),
+	)
+}
+
 // CreateInstanceGroupRequest is the body of POST /instance-groups.
 // Experimental: This API and its SDK types may change in backwards-incompatible ways.
 type CreateInstanceGroupRequest struct {
@@ -134,6 +148,8 @@ type CreateInstanceGroupRequest struct {
 	Interconnect *InstanceGroupInterconnectRequest `json:"interconnect,omitempty"`
 	Template     InstanceGroupTemplateRequest      `json:"template"`
 	Capacity     *InstanceGroupCapacityRequest     `json:"capacity,omitempty"`
+	// Tags are inherited by instances, and their new OS volumes, created in the group. Maximum 10.
+	Tags []TagRequest `json:"tags,omitempty"`
 }
 
 func (r CreateInstanceGroupRequest) Validate() error {
@@ -146,6 +162,7 @@ func (r CreateInstanceGroupRequest) Validate() error {
 		validation.Field(&r.Interconnect),
 		validation.Field(&r.Template),
 		validation.Field(&r.Capacity),
+		validation.Field(&r.Tags, validation.Length(0, MaxTagsPerResource)),
 	)
 }
 
@@ -223,6 +240,9 @@ type UpdateInstanceGroupRequest struct {
 	Description **string                            `json:"description,omitempty"`
 	Template    *UpdateInstanceGroupTemplateRequest `json:"template,omitempty"`
 	Capacity    *InstanceGroupCapacityRequest       `json:"capacity,omitempty"`
+	// Tags replaces the full tag set; a pointer to an empty slice removes all tags.
+	// Instances already in the group keep their tags.
+	Tags *[]TagRequest `json:"tags,omitempty"`
 }
 
 func (r UpdateInstanceGroupRequest) Validate() error {
@@ -231,6 +251,7 @@ func (r UpdateInstanceGroupRequest) Validate() error {
 		validation.Field(&r.Description, validation.RuneLength(0, 255)),
 		validation.Field(&r.Template),
 		validation.Field(&r.Capacity),
+		validation.Field(&r.Tags, validation.Length(0, MaxTagsPerResource)),
 	)
 }
 

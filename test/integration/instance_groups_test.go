@@ -76,6 +76,7 @@ func TestInstanceGroupsLifecycleIntegration(t *testing.T) {
 			MinSize:  &minSizePointer,
 			MaxSize:  &maxSizePointer,
 		},
+		Tags: []verda.TagRequest{{Key: "created-by", Value: "sdk-integration-test"}},
 	})
 	if err != nil {
 		t.Fatalf("create instance group: %v", err)
@@ -84,8 +85,13 @@ func TestInstanceGroupsLifecycleIntegration(t *testing.T) {
 	if group.Size != 0 {
 		t.Errorf("new group size = %d, want 0", group.Size)
 	}
+	if !hasTag(group.Tags, "created-by", "sdk-integration-test") {
+		t.Errorf("creation tag missing from group: %+v", group.Tags)
+	}
 
-	groups, err := client.InstanceGroups.List(ctx)
+	groups, err := client.InstanceGroups.List(ctx, &verda.ListInstanceGroupsOptions{
+		Tags: []verda.TagFilter{{Key: "created-by", Value: "sdk-integration-test"}},
+	})
 	if err != nil {
 		t.Fatalf("list instance groups: %v", err)
 	}
@@ -97,7 +103,23 @@ func TestInstanceGroupsLifecycleIntegration(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("created group %s is absent from List", groupID)
+		t.Errorf("created group %s is absent from tag-filtered List", groupID)
+	}
+
+	tag, err := client.InstanceGroups.AddTag(ctx, groupID, verda.TagRequest{Key: "environment", Value: "test"})
+	if err != nil {
+		t.Fatalf("add instance group tag: %v", err)
+	}
+	if tag.ID == "" || tag.Key != "environment" || tag.Value != "test" {
+		t.Errorf("unexpected added tag: %+v", tag)
+	}
+	_, err = client.InstanceGroups.AddTag(ctx, groupID, verda.TagRequest{Key: "environment", Value: "test"})
+	var conflictErr *verda.APIError
+	if !errors.As(err, &conflictErr) || conflictErr.StatusCode != http.StatusConflict {
+		t.Errorf("duplicate AddTag error = %v, want API 409", err)
+	}
+	if err := client.InstanceGroups.DeleteTag(ctx, groupID, "environment"); err != nil {
+		t.Fatalf("delete instance group tag: %v", err)
 	}
 
 	group, err = client.InstanceGroups.GetByID(ctx, groupID)
@@ -111,16 +133,30 @@ func TestInstanceGroupsLifecycleIntegration(t *testing.T) {
 	newName := group.Name + "-updated"
 	var clearDescription *string
 	maxSize = 4
+	replacementTags := []verda.TagRequest{{Key: "team", Value: "sdk"}}
 	group, err = client.InstanceGroups.Update(ctx, groupID, verda.UpdateInstanceGroupRequest{
 		Name:        &newName,
 		Description: &clearDescription,
 		Capacity:    &verda.InstanceGroupCapacityRequest{MaxSize: &maxSizePointer},
+		Tags:        &replacementTags,
 	})
 	if err != nil {
 		t.Fatalf("update instance group: %v", err)
 	}
 	if group.Name != newName || group.Description != nil || group.Capacity.MaxSize == nil || *group.Capacity.MaxSize != maxSize {
 		t.Errorf("unexpected updated group: %+v", group)
+	}
+	if len(group.Tags) != 1 || !hasTag(group.Tags, "team", "sdk") {
+		t.Errorf("updated tags = %+v, want only team=sdk", group.Tags)
+	}
+
+	noTags := []verda.TagRequest{}
+	group, err = client.InstanceGroups.Update(ctx, groupID, verda.UpdateInstanceGroupRequest{Tags: &noTags})
+	if err != nil {
+		t.Fatalf("clear instance group tags: %v", err)
+	}
+	if len(group.Tags) != 0 {
+		t.Errorf("tags after clearing = %+v, want none", group.Tags)
 	}
 
 	if err := client.InstanceGroups.Delete(ctx, groupID); err != nil {

@@ -14,7 +14,10 @@
 
 package verda
 
-import "context"
+import (
+	"context"
+	"net/url"
+)
 
 const instanceGroupsBasePath = "/instance-groups"
 
@@ -28,8 +31,24 @@ func instanceGroupPath(id string) (string, error) {
 	return joinPath(instanceGroupsBasePath, "instanceGroupID", id, "")
 }
 
-func (s *InstanceGroupService) List(ctx context.Context) ([]InstanceGroup, error) {
-	groups, _, err := getRequest[[]InstanceGroup](ctx, s.client, instanceGroupsBasePath)
+// List returns the project's instance groups; nil opts applies no filters.
+func (s *InstanceGroupService) List(ctx context.Context, opts *ListInstanceGroupsOptions) ([]InstanceGroup, error) {
+	path := instanceGroupsBasePath
+	if opts != nil {
+		if err := opts.Validate(); err != nil {
+			return nil, err
+		}
+
+		params := url.Values{}
+		for _, tag := range opts.Tags {
+			params.Add("tag", tag.String())
+		}
+		if len(params) > 0 {
+			path += "?" + params.Encode()
+		}
+	}
+
+	groups, _, err := getRequest[[]InstanceGroup](ctx, s.client, path)
 	if err != nil {
 		return nil, err
 	}
@@ -86,4 +105,16 @@ func (s *InstanceGroupService) Delete(ctx context.Context, id string) error {
 	}
 	_, err = deleteRequestAllowEmptyResponse(ctx, s.client, path)
 	return err
+}
+
+// AddTag adds one tag (empty Value for freeform) to a group; only instances created afterwards
+// inherit it. Maximum 10 tags; an already linked tag returns *APIError with StatusCode 409.
+func (s *InstanceGroupService) AddTag(ctx context.Context, groupID string, req TagRequest) (*Tag, error) {
+	return addResourceTag(ctx, s.client, instanceGroupsBasePath, groupID, req)
+}
+
+// DeleteTag removes the tag with the given key from an instance group.
+// Instances already in the group keep their tags.
+func (s *InstanceGroupService) DeleteTag(ctx context.Context, groupID, key string) error {
+	return deleteResourceTag(ctx, s.client, instanceGroupsBasePath, groupID, key)
 }
