@@ -151,6 +151,8 @@ const (
 
 // LaunchSecurity accepts inputs for one platform, AMD SEV-SNP or Intel TDX.
 // Supply raw bytes. The SDK base64-encodes them for the API.
+// If a create error echoes those base64 values, the SDK redacts them in debug
+// logs and in the returned [APIError] message and details.
 type LaunchSecurity struct {
 	HostData         []byte `json:"host_data,omitempty"`
 	IDBlock          []byte `json:"id_block,omitempty"`

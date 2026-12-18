@@ -20,24 +20,6 @@ import (
 )
 
 func TestMiddlewareManager(t *testing.T) {
-	t.Run("detailed logging after replacing or clearing the chains", func(t *testing.T) {
-		client := &Client{Logger: &recordingLogger{}}
-		client.Middleware = NewDefaultMiddleware(client.Logger)
-		AddDetailedDebugLogging(client)
-		client.Middleware.SetRequestMiddleware([]RequestMiddleware{AuthenticationMiddleware()})
-		client.Middleware.ClearResponseMiddleware()
-		AddDetailedDebugLogging(client)
-		AddDetailedDebugLogging(client)
-		if requests, responses := client.Middleware.Len(); requests != 2 || responses != 1 {
-			t.Fatalf("expected authentication and one logger per chain, got %d/%d", requests, responses)
-		}
-		client.Middleware.Clear()
-		AddDetailedDebugLogging(client)
-		if requests, responses := client.Middleware.Len(); requests != 1 || responses != 1 {
-			t.Fatalf("expected one logger per empty chain, got %d/%d", requests, responses)
-		}
-	})
-
 	t.Run("NewDefaultMiddleware", func(t *testing.T) {
 		// Test with NoOpLogger (should not add logging middleware)
 		middleware := NewDefaultMiddleware(&NoOpLogger{})

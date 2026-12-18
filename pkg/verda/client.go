@@ -83,8 +83,8 @@ func NewClient(options ...ClientOption) (*Client, error) {
 		option(client)
 	}
 
-	verbose := strings.EqualFold(os.Getenv("VERDA_DEBUG"), trueString)
-	if verbose {
+	// Enable debug logging via VERDA_DEBUG env var if no custom logger was set
+	if verdaDebug := os.Getenv("VERDA_DEBUG"); strings.ToLower(verdaDebug) == trueString {
 		if _, isNoOp := client.Logger.(*NoOpLogger); isNoOp {
 			client.Logger = NewStdLogger(true)
 		}
@@ -92,8 +92,10 @@ func NewClient(options ...ClientOption) (*Client, error) {
 
 	client.Middleware = NewDefaultMiddlewareWithUserAgent(client.Logger, client.UserAgent)
 
-	if verbose {
-		AddDetailedDebugLogging(client)
+	// Wire up debug middleware if VERDA_DEBUG is set
+	if verdaDebug := os.Getenv("VERDA_DEBUG"); strings.ToLower(verdaDebug) == trueString {
+		client.Middleware.AddRequestMiddleware(DebugLoggingMiddleware(client.Logger))
+		client.Middleware.AddResponseMiddleware(DebugResponseLoggingMiddleware(client.Logger))
 	}
 
 	if client.ClientID == "" {

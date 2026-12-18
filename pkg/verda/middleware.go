@@ -422,9 +422,12 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				path = ctx.Request.Path
 			}
 			logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
-			var apiErr *APIError
-			if ctx.Error != nil && !errors.As(ctx.Error, &apiErr) {
+			if ctx.Error != nil {
 				logger.Info("Error: %v", ctx.Error)
+				var apiErr *APIError
+				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+					logger.Info("Error code: %s", apiErr.Code)
+				}
 			}
 			logger.Info("==================")
 			return next(ctx)
@@ -434,5 +437,6 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 
 // AddDetailedDebugLogging adds verbose request/response logging with sensitive values redacted.
 func AddDetailedDebugLogging(client *Client) {
-	client.Middleware.setLogging(DebugLoggingMiddleware(client.Logger), DebugResponseLoggingMiddleware(client.Logger))
+	client.AddRequestMiddleware(DebugLoggingMiddleware(client.Logger))
+	client.AddResponseMiddleware(DebugResponseLoggingMiddleware(client.Logger))
 }
