@@ -15,7 +15,9 @@
 package verda
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -103,7 +105,11 @@ func (s *InstanceService) createWithPlainTextResponse(ctx context.Context, req C
 		if err != nil {
 			return nil, err
 		}
-		s.client.Logger.Debug("Instance creation failed with status %d: %s", resp.StatusCode, string(body))
+		if req.LaunchSecurity != nil {
+			body = req.LaunchSecurity.redactErrorBody(body)
+		}
+		// makeRequest bypasses the logging middleware, so redact here.
+		s.client.Logger.Debug("Instance creation failed with status %d: %s", resp.StatusCode, redactDebugBody(body, "/instances"))
 
 		return nil, parseAPIError(resp.StatusCode, body)
 	}
@@ -121,6 +127,26 @@ func (s *InstanceService) createWithPlainTextResponse(ctx context.Context, req C
 	}
 
 	return &instance, nil
+}
+
+func (s *LaunchSecurity) redactErrorBody(body []byte) []byte {
+	if bytes.ContainsRune(body, '\\') && json.Valid(body) {
+		// A validation error can echo base64 with JSON escapes.
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err == nil {
+			if normalized, err := json.Marshal(value); err == nil {
+				body = normalized
+			}
+		}
+	}
+	for _, value := range [][]byte{s.IDAuth, s.IDBlock, s.MRConfigID, s.MROwner, s.MROwnerConfig, s.HostData} {
+		if len(value) > 0 {
+			body = bytes.ReplaceAll(body, []byte(base64.StdEncoding.EncodeToString(value)), []byte(redacted))
+		}
+	}
+	return body
 }
 
 // Action performs an action on one or more instances.

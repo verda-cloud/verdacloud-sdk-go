@@ -124,6 +124,17 @@ newInstance, err := client.Instances.Create(ctx, verda.CreateInstanceRequest{
     LocationCode: verda.LocationFIN03,
 })
 
+// Confidential-computing instance with launch inputs (AMD SEV-SNP here; TDX types take MRConfigID, MROwner, MROwnerConfig)
+hostData, _ := hex.DecodeString("d0122c80dbed63cd79a04dd9f6d07f66fa158b596c12ec33d1e54ac642649565")
+ccInstance, err := client.Instances.Create(ctx, verda.CreateInstanceRequest{
+    InstanceType:   "8B300.240V.CC.AMD",
+    Image:          "26.04.cuda13.4.cc",
+    Hostname:       "sealed-inference",
+    SSHKeyIDs:      []string{"ssh_key_id"},
+    LocationCode:   verda.LocationFIN03,
+    LaunchSecurity: &verda.LaunchSecurity{HostData: hostData},
+})
+
 // Control instances
 err = client.Instances.Shutdown(ctx, "instance_id")
 

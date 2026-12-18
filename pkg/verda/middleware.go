@@ -334,6 +334,8 @@ func redactDebugBody(body []byte, path string) string {
 					name == "jupyter_token", name == "kubeconfig", name == "value_or_reference_to_secret",
 					name == "base64_content", name == "service_account_key", name == "docker_config_json",
 					name == "access_key_id", name == "secret_access_key", name == "startup_script", name == "script",
+					name == "host_data", name == "id_block", name == "id_auth",
+					name == "mr_config_id", name == "mr_owner", name == "mr_owner_config",
 					name == "value" && strings.HasSuffix(path, "/secrets"),
 					name == "key" && strings.Contains(path, "/inference/api-keys"):
 					v[key] = redacted
