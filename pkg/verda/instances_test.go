@@ -592,8 +592,10 @@ func TestInstanceService_CreateWithLaunchSecurity(t *testing.T) {
 			"host_data": base64.StdEncoding.EncodeToString(host), "id_block": base64.StdEncoding.EncodeToString(block),
 			"id_auth": base64.StdEncoding.EncodeToString(auth), "author_key_enabled": true,
 		}},
-		{"TDX", &LaunchSecurity{MRConfigID: bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize)}, map[string]any{
-			"mr_config_id": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize)),
+		{"TDX", &LaunchSecurity{MRConfigID: bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize), MROwner: bytes.Repeat([]byte{5}, LaunchSecurityTDXMRSize), MROwnerConfig: bytes.Repeat([]byte{6}, LaunchSecurityTDXMRSize)}, map[string]any{
+			"mr_config_id":    base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, LaunchSecurityTDXMRSize)),
+			"mr_owner":        base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, LaunchSecurityTDXMRSize)),
+			"mr_owner_config": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{6}, LaunchSecurityTDXMRSize)),
 		}},
 		{"none", nil, nil},
 	} {
@@ -674,15 +676,16 @@ func TestLaunchSecurityValidation(t *testing.T) {
 	})
 }
 
-func TestInstanceService_CreateFailureDoesNotLogLaunchInputs(t *testing.T) {
-	host := bytes.Repeat([]byte{7}, LaunchSecurityHostDataSize)
+func TestInstanceService_CreateFailureLogsRedactedBody(t *testing.T) {
+	host := bytes.Repeat([]byte{0xff}, LaunchSecurityHostDataSize)
 	encoded := base64.StdEncoding.EncodeToString(host)
 	srv := testutil.NewMockServer()
 	defer srv.Close()
 	srv.SetHandler(http.MethodPost, "/instances", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"message":"launch_security rejected","host_data":"` + encoded + `"}`))
+		escaped := strings.ReplaceAll(encoded, "/", `\/`)
+		_, _ = w.Write([]byte(`{"message":"launch_security rejected: ` + escaped + `","details":["` + escaped + `"],"launch_security":{"host_data":"` + encoded + `"},"startup_script":"echo top-secret"}`))
 	})
 	c := NewTestClient(t, srv)
 	logger := &recordingLogger{}
@@ -695,12 +698,17 @@ func TestInstanceService_CreateFailureDoesNotLogLaunchInputs(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected a 400 API error, got %v", err)
 	}
-	logged := strings.Join(logger.lines, "\n")
-	if strings.Contains(logged, encoded) {
-		t.Fatalf("launch input leaked into the debug log:\n%s", logged)
+	if apiErr.Message != "launch_security rejected: [REDACTED]" || apiErr.Details != `["[REDACTED]"]` {
+		t.Fatal("expected the API diagnostic with echoed inputs redacted")
 	}
-	if !strings.Contains(logged, "status 400") {
-		t.Fatalf("expected the failure status in the debug log, got:\n%s", logged)
+	logged := strings.Join(logger.lines, "\n")
+	for _, want := range []string{"status 400", "launch_security rejected", `"host_data":"[REDACTED]"`} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected %q in the debug log, got:\n%s", want, logged)
+		}
+	}
+	if strings.Contains(logged, encoded) || strings.Contains(logged, "top-secret") {
+		t.Fatalf("a sensitive value leaked into the debug log:\n%s", logged)
 	}
 }
 

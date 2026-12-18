@@ -137,13 +137,11 @@ type CreateInstanceRequest struct {
 	PublicIP  *IPAllocation `json:"public_ip,omitempty"`
 	// Tags are key-value tags applied to the new instance. Maximum 10.
 	Tags []TagRequest `json:"tags,omitempty"`
-	// LaunchSecurity carries customer launch inputs. Confidential-compute
-	// instance types only: the API rejects it for other types and for the
-	// wrong CPU vendor.
+	// Confidential-compute instance types only.
 	LaunchSecurity *LaunchSecurity `json:"launch_security,omitempty"`
 }
 
-// Exact decoded sizes of the LaunchSecurity fields; the firmware rejects any other size.
+// Launch input sizes in bytes.
 const (
 	LaunchSecurityHostDataSize = 32
 	LaunchSecurityIDBlockSize  = 96
@@ -151,16 +149,8 @@ const (
 	LaunchSecurityTDXMRSize    = 48
 )
 
-// LaunchSecurity holds the launch inputs of a confidential-compute instance.
-// Each byte slice is sent as standard base64.
-//
-// AMD SEV-SNP: HostData is copied unchanged into every attestation report.
-// IDBlock and IDAuth, always together, make the firmware refuse a launch whose
-// measurement or policy differs from the signed block; AuthorKeyEnabled also
-// verifies the author key signature carried in IDAuth.
-//
-// Intel TDX: MRConfigID, MROwner and MROwnerConfig are reflected in the TD
-// report. SNP and TDX fields cannot be combined.
+// LaunchSecurity accepts inputs for one platform, AMD SEV-SNP or Intel TDX.
+// Supply raw bytes. The SDK base64-encodes them for the API.
 type LaunchSecurity struct {
 	HostData         []byte `json:"host_data,omitempty"`
 	IDBlock          []byte `json:"id_block,omitempty"`
@@ -171,9 +161,7 @@ type LaunchSecurity struct {
 	MROwnerConfig    []byte `json:"mr_owner_config,omitempty"`
 }
 
-// exactBytes accepts a nil slice (field omitted) and rejects any supplied
-// slice of another length, including an empty one: an empty file must not
-// silently drop the launch constraint the caller intended.
+// Only nil omits an optional field.
 func exactBytes(size int) validation.Rule {
 	return validation.By(func(value any) error {
 		b, _ := value.([]byte)
@@ -187,7 +175,7 @@ func exactBytes(size int) validation.Rule {
 	})
 }
 
-// Validate validates the LaunchSecurity fields
+// Validate checks input sizes and platform-specific field combinations.
 func (s LaunchSecurity) Validate() error {
 	err := validation.ValidateStruct(&s,
 		validation.Field(&s.HostData, exactBytes(LaunchSecurityHostDataSize)),
@@ -203,7 +191,7 @@ func (s LaunchSecurity) Validate() error {
 	snp := s.HostData != nil || s.IDBlock != nil || s.IDAuth != nil
 	tdx := s.MRConfigID != nil || s.MROwner != nil || s.MROwnerConfig != nil
 	if !snp && !tdx && !s.AuthorKeyEnabled {
-		return errors.New("launch_security has no inputs set")
+		return errors.New("no inputs set")
 	}
 	if (s.IDBlock == nil) != (s.IDAuth == nil) {
 		return errors.New("id_block and id_auth must be set together")
