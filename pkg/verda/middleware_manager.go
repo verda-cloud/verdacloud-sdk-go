@@ -23,6 +23,8 @@ type Middleware struct {
 	mu                 sync.RWMutex
 	requestMiddleware  []RequestMiddleware
 	responseMiddleware []ResponseMiddleware
+	// One-based positions of the SDK's logging hooks; zero means the chain has no managed logger.
+	requestLogSlot, responseLogSlot int
 }
 
 // NewMiddleware creates a new Middleware manager with optional default middleware
@@ -52,13 +54,28 @@ func NewDefaultMiddlewareWithUserAgent(logger Logger, customUserAgent string) *M
 		ErrorHandlingMiddleware(),
 	}
 
-	// Add logging middleware if logger supports debug (not NoOpLogger)
+	m := NewMiddleware(requestMiddleware, responseMiddleware)
 	if _, isNoOp := logger.(*NoOpLogger); !isNoOp {
-		requestMiddleware = append(requestMiddleware, LoggingMiddleware(logger))
-		responseMiddleware = append(responseMiddleware, ResponseLoggingMiddleware(logger))
+		m.setLogging(LoggingMiddleware(logger), ResponseLoggingMiddleware(logger))
 	}
+	return m
+}
 
-	return NewMiddleware(requestMiddleware, responseMiddleware)
+func (m *Middleware) setLogging(request RequestMiddleware, response ResponseMiddleware) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.requestLogSlot == 0 {
+		m.requestMiddleware = append(m.requestMiddleware, request)
+		m.requestLogSlot = len(m.requestMiddleware)
+	} else {
+		m.requestMiddleware[m.requestLogSlot-1] = request
+	}
+	if m.responseLogSlot == 0 {
+		m.responseMiddleware = append(m.responseMiddleware, response)
+		m.responseLogSlot = len(m.responseMiddleware)
+	} else {
+		m.responseMiddleware[m.responseLogSlot-1] = response
+	}
 }
 
 // Snapshot returns thread-safe copies of the current middleware chains
@@ -83,12 +100,11 @@ func (m *Middleware) SetRequestMiddleware(middleware []RequestMiddleware) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requestMiddleware = append([]RequestMiddleware{}, middleware...)
+	m.requestLogSlot = 0
 }
 
 func (m *Middleware) ClearRequestMiddleware() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.requestMiddleware = []RequestMiddleware{}
+	m.SetRequestMiddleware(nil)
 }
 
 func (m *Middleware) LenRequestMiddleware() int {
@@ -108,12 +124,11 @@ func (m *Middleware) SetResponseMiddleware(middleware []ResponseMiddleware) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.responseMiddleware = append([]ResponseMiddleware{}, middleware...)
+	m.responseLogSlot = 0
 }
 
 func (m *Middleware) ClearResponseMiddleware() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.responseMiddleware = []ResponseMiddleware{}
+	m.SetResponseMiddleware(nil)
 }
 
 func (m *Middleware) LenResponseMiddleware() int {
@@ -128,6 +143,7 @@ func (m *Middleware) Clear() {
 	defer m.mu.Unlock()
 	m.requestMiddleware = []RequestMiddleware{}
 	m.responseMiddleware = []ResponseMiddleware{}
+	m.requestLogSlot, m.responseLogSlot = 0, 0
 }
 
 func (m *Middleware) Len() (requestCount, responseCount int) {

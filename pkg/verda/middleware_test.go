@@ -762,9 +762,10 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 	if err := client.ContainerDeployments.CreateSecret(context.Background(), &CreateSecretRequest{Name: "test", Value: secret}); err == nil || !strings.Contains(err.Error(), "invalid input") {
 		t.Fatalf("expected API error, got %v", err)
 	}
-	for _, want := range []string{"Response error code: invalid_request", "Error code: invalid_request", "invalid input", "missing field"} {
-		if !strings.Contains(strings.Join(logger.lines, "\n"), want) {
-			t.Errorf("expected %q in response logs: %s", want, strings.Join(logger.lines, "\n"))
+	firstRequest := strings.Join(logger.lines, "\n")
+	for _, want := range []string{"=== API Request ===", "=== API Response ===", "invalid_request", "invalid input", "missing field"} {
+		if strings.Count(firstRequest, want) != 1 {
+			t.Errorf("expected %q once in response logs: %s", want, firstRequest)
 		}
 	}
 	_, err = client.Instances.Create(context.Background(), CreateInstanceRequest{InstanceType: "test", Image: "test", Hostname: "test"})
