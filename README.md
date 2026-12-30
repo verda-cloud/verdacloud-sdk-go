@@ -679,11 +679,12 @@ Other behavior to know:
 
 - A wait never exceeds 30 seconds. A `Retry-After` header (seconds or an HTTP date) on a 429 or 503 raises the wait up to that ceiling, so the cap can be shorter than what the server asked for.
 - Retrying stops when the request's context is done. The total time of a call can reach `(retries+1) × HTTPClient.Timeout` plus the waits, so set a context deadline if you need a bound.
-- A request with a body is retried only if the body can be sent again (`http.Request.GetBody` is set; `NewRequest` does this for `bytes.Reader`, `strings.Reader` and similar). A middleware that transforms the body must also update `GetBody` and `ContentLength`, or a retry sends the original bytes.
+- A request with a body is retried only if the body can be sent again (`http.Request.GetBody` is set; `NewRequest` does this for `bytes.Reader`, `strings.Reader` and similar).
+- Every attempt starts from the request and headers as the retry middleware received them, and middleware added after it runs again for each attempt. A middleware added before it that transforms the body must also update `GetBody` and `ContentLength`, or a retry sends the original bytes.
 - GET retries include permanent transport failures such as an untrusted TLS certificate, so a misconfigured base URL fails only after the retries are used up. A redirect that the redirect policy refuses (10 hops, or an error from your `CheckRedirect`) is not retried.
 - Retrying a write after a dial failure assumes a transport that fires `httptrace` callbacks and does not retry writes itself, as `net/http.Transport` does. With another transport, set `Response.Request` and avoid retrying writes inside it, or do not rely on write retries.
 - If your `http.Client` has a transport that also retries, a failure is retried by both.
-- Calls that bypass the middleware chain are not retried: instance create and actions, volume create and actions, SSH key and startup script create, the instance type availability check, and the OAuth token requests.
+- Calls that bypass the middleware chain are not retried: instance create and actions, volume create and clone, SSH key and startup script create, the instance type availability check, and the OAuth token requests.
 
 ### Custom Request Middleware
 
@@ -691,8 +692,9 @@ A request middleware wraps the real HTTP call. This also holds when you do not u
 
 - Every call to `next(ctx)` sends a request, and code after it runs once the response is back. It can no longer change or stop that request. Older SDK versions sent the request only after all middleware had returned, so move header changes and checks before `next(ctx)`.
 - For a non-2xx status `next(ctx)` returns an error that wraps the `*APIError`: match it with `errors.As`, not with a type assertion. Wrapping that error does not change what `Do` returns: you still get the response and the `*APIError` itself.
-- If a middleware returns its own error after the server answered, `Do` returns the response together with an error that names the status, for example `request middleware failed after the server answered 201`. Service methods return only the error. The write may have taken effect, so check the server before you repeat it. A value the API shows only once, such as a new inference API key, is lost in that case.
-- Set and delete headers with `ctx.Headers.Set` and `ctx.Headers.Del`. If you assign a new map to `ctx.Headers`, its headers are added to the caller's, and nothing is removed.
+- If a middleware returns its own error after the server answered, `Do` returns the response together with an error that names the status, for example `request middleware failed after the server answered 201`. Service methods return only the error; for a non-2xx answer `errors.As` still finds the `*APIError` in it. The write may have taken effect, so check the server before you repeat it. A value the API shows only once, such as a new inference API key, is lost in that case.
+- Set and delete headers with `ctx.Headers.Set` and `ctx.Headers.Del`. If you assign a new map to `ctx.Headers`, the caller's own headers are still sent, but headers set by earlier middleware are lost, including the bearer token.
+- Return only after `next(ctx)` has returned. To limit the time of a call, set a deadline on the request's context instead of running `next` in a goroutine.
 - If you replace `ctx.Request`, the new request is the one that is sent, including the bearer token.
 
 ### Debug Logging
@@ -719,7 +721,7 @@ export VERDA_DEBUG=true
 go run main.go
 ```
 
-Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/token`, `/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where error bodies, error text and error codes are omitted and only the status is logged. `WithDebugLogging(true)` also enables basic request timing logs.
+Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/token`, `/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where error bodies, error text and error codes are omitted and only the status is logged. Errors of other calls that may contain a secret, such as creating a container deployment with environment values, are logged. `WithDebugLogging(true)` also enables basic request timing logs.
 
 Useful for debugging API issues. In production, leave it off.
 
