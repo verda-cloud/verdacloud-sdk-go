@@ -29,7 +29,8 @@ import (
 )
 
 const testClusterJSON = `{
-	"name": "my-cluster",
+	"name": "mkc_7qk2m9xb",
+	"display_name": "my-cluster",
 	"kubernetes_version": "1.31.1",
 	"location": "FIN-03",
 	"network": "net_123",
@@ -58,7 +59,7 @@ func TestManagedKubernetesService_List(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Total-Count", "2")
 		if _, err := w.Write([]byte("[" + testClusterJSON + `,{
@@ -87,7 +88,7 @@ func TestManagedKubernetesService_List(t *testing.T) {
 		}
 
 		c := clusters[0]
-		if c.Name != "my-cluster" || c.KubernetesVersion != "1.31.1" || c.NetworkID != "net_123" || c.SubnetID != "sub_123" {
+		if c.ID != "mkc_7qk2m9xb" || c.DisplayName != "my-cluster" || c.KubernetesVersion != "1.31.1" || c.NetworkID != "net_123" || c.SubnetID != "sub_123" {
 			t.Errorf("unexpected cluster: %+v", c)
 		}
 		if c.Phase != ManagedKubernetesClusterPhaseRunning {
@@ -117,7 +118,7 @@ func TestManagedKubernetesService_Get(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(testClusterJSON)); err != nil {
 			t.Errorf("write mock response: %v", err)
@@ -125,12 +126,12 @@ func TestManagedKubernetesService_Get(t *testing.T) {
 	})
 
 	t.Run("get cluster", func(t *testing.T) {
-		cluster, err := client.ManagedKubernetes.Get(context.Background(), "FIN-03", "my-cluster")
+		cluster, err := client.ManagedKubernetes.Get(context.Background(), "mkc_7qk2m9xb")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		if cluster.Name != "my-cluster" || cluster.Location != "FIN-03" {
+		if cluster.ID != "mkc_7qk2m9xb" || cluster.Location != "FIN-03" {
 			t.Errorf("unexpected cluster: %+v", cluster)
 		}
 		if cluster.DNSSuffix != "cluster.local" || cluster.ExternalEndpoint != "https://k8s.example.com:6443" {
@@ -148,7 +149,7 @@ func TestManagedKubernetesService_GetEnabledLocations(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/enabled_locations", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/enabled_locations", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(`{"locations": ["FIN-01", "FIN-03"]}`)); err != nil {
 			t.Errorf("write mock response: %v", err)
@@ -173,7 +174,7 @@ func TestManagedKubernetesService_Create(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodPost, "/mk8sclusters", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodPost, "/mk8s", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("mock JSON operation failed: %v", err)
@@ -208,7 +209,7 @@ func TestManagedKubernetesService_Create(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		if cluster.Name != "my-cluster" || cluster.Phase != ManagedKubernetesClusterPhaseRunning {
+		if cluster.ID != "mkc_7qk2m9xb" || cluster.Phase != ManagedKubernetesClusterPhaseRunning {
 			t.Errorf("unexpected cluster: %+v", cluster)
 		}
 	})
@@ -223,7 +224,7 @@ func TestManagedKubernetesService_Create(t *testing.T) {
 			}(),
 			"name too long": func() CreateManagedKubernetesClusterRequest {
 				r := validReq
-				r.Name = strings.Repeat("a", managedKubernetesNameMaxLength+1)
+				r.Name = strings.Repeat("a", dns1123LabelMaxLength+1)
 				return r
 			}(),
 			"pod cidr too small": func() CreateManagedKubernetesClusterRequest {
@@ -261,7 +262,7 @@ func TestManagedKubernetesService_Update(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodPatch, "/mk8sclusters/FIN-03/my-cluster", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodPatch, "/mk8s/mkc_7qk2m9xb", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("mock JSON operation failed: %v", err)
@@ -278,7 +279,7 @@ func TestManagedKubernetesService_Update(t *testing.T) {
 	})
 
 	t.Run("update kubernetes version", func(t *testing.T) {
-		cluster, err := client.ManagedKubernetes.Update(context.Background(), "FIN-03", "my-cluster", UpdateManagedKubernetesClusterRequest{
+		cluster, err := client.ManagedKubernetes.Update(context.Background(), "mkc_7qk2m9xb", UpdateManagedKubernetesClusterRequest{
 			KubernetesVersion: "1.32.0",
 		})
 		if err != nil {
@@ -289,10 +290,14 @@ func TestManagedKubernetesService_Update(t *testing.T) {
 		}
 	})
 
-	t.Run("empty version rejected", func(t *testing.T) {
-		_, err := client.ManagedKubernetes.Update(context.Background(), "FIN-03", "my-cluster", UpdateManagedKubernetesClusterRequest{})
-		if err == nil {
-			t.Error("expected validation error, got nil")
+	t.Run("empty update rejected", func(t *testing.T) {
+		for name, req := range map[string]UpdateManagedKubernetesClusterRequest{
+			"zero value": {},
+			"empty maps": {Labels: map[string]string{}, Annotations: map[string]string{}},
+		} {
+			if _, err := client.ManagedKubernetes.Update(context.Background(), "mkc_7qk2m9xb", req); err == nil {
+				t.Errorf("%s: expected validation error, got nil", name)
+			}
 		}
 	})
 }
@@ -303,19 +308,21 @@ func TestManagedKubernetesService_Delete(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/my-cluster", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodDelete, "/mk8s/mkc_7qk2m9xb", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 
 	t.Run("delete cluster", func(t *testing.T) {
-		if err := client.ManagedKubernetes.Delete(context.Background(), "FIN-03", "my-cluster"); err != nil {
+		if err := client.ManagedKubernetes.Delete(context.Background(), "mkc_7qk2m9xb"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 }
 
 const testPoolJSON = `{
-	"name": "cpu-workers",
+	"name": "mkp_3hd8w2ra",
+	"display_name": "cpu-workers",
+	"infiniband": false,
 	"replicas": 3,
 	"ready_replicas": 2,
 	"instance_type": "CPU.4V.16",
@@ -337,7 +344,7 @@ func TestManagedKubernetesService_ListNodePools(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster/pools", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb/pools", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte("[" + testPoolJSON + `,{
 			"name": "gpu-workers",
@@ -352,7 +359,7 @@ func TestManagedKubernetesService_ListNodePools(t *testing.T) {
 	})
 
 	t.Run("list pools", func(t *testing.T) {
-		pools, err := client.ManagedKubernetes.ListNodePools(context.Background(), "FIN-03", "my-cluster")
+		pools, err := client.ManagedKubernetes.ListNodePools(context.Background(), "mkc_7qk2m9xb")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -362,7 +369,7 @@ func TestManagedKubernetesService_ListNodePools(t *testing.T) {
 		}
 
 		p := pools[0]
-		if p.Name != "cpu-workers" || p.Replicas != 3 || p.ReadyReplicas != 2 || p.InstanceType != "CPU.4V.16" {
+		if p.ID != "mkp_3hd8w2ra" || p.DisplayName != "cpu-workers" || p.Replicas != 3 || p.ReadyReplicas != 2 || p.InstanceType != "CPU.4V.16" {
 			t.Errorf("unexpected pool: %+v", p)
 		}
 		if p.State != ManagedKubernetesNodePoolStateDegraded {
@@ -389,7 +396,7 @@ func TestManagedKubernetesService_GetNodePool(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster/pools/cpu-workers", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb/pools/mkp_3hd8w2ra", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(testPoolJSON)); err != nil {
 			t.Errorf("write mock response: %v", err)
@@ -397,12 +404,12 @@ func TestManagedKubernetesService_GetNodePool(t *testing.T) {
 	})
 
 	t.Run("get pool", func(t *testing.T) {
-		pool, err := client.ManagedKubernetes.GetNodePool(context.Background(), "FIN-03", "my-cluster", "cpu-workers")
+		pool, err := client.ManagedKubernetes.GetNodePool(context.Background(), "mkc_7qk2m9xb", "mkp_3hd8w2ra")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		if pool.Name != "cpu-workers" || len(pool.SSHKeyIDs) != 2 || pool.SSHKeyIDs[0] != "key_1" {
+		if pool.ID != "mkp_3hd8w2ra" || len(pool.SSHKeyIDs) != 2 || pool.SSHKeyIDs[0] != "key_1" {
 			t.Errorf("unexpected pool: %+v", pool)
 		}
 		if pool.CreatedAt.IsZero() {
@@ -417,7 +424,7 @@ func TestManagedKubernetesService_CreateNodePool(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodPost, "/mk8sclusters/FIN-03/my-cluster/pools", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodPost, "/mk8s/mkc_7qk2m9xb/pools", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("mock JSON operation failed: %v", err)
@@ -446,12 +453,12 @@ func TestManagedKubernetesService_CreateNodePool(t *testing.T) {
 	}
 
 	t.Run("create pool", func(t *testing.T) {
-		pool, err := client.ManagedKubernetes.CreateNodePool(context.Background(), "FIN-03", "my-cluster", validReq)
+		pool, err := client.ManagedKubernetes.CreateNodePool(context.Background(), "mkc_7qk2m9xb", validReq)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		if pool.Name != "cpu-workers" || pool.State != ManagedKubernetesNodePoolStateDegraded {
+		if pool.ID != "mkp_3hd8w2ra" || pool.State != ManagedKubernetesNodePoolStateDegraded {
 			t.Errorf("unexpected pool: %+v", pool)
 		}
 	})
@@ -470,7 +477,7 @@ func TestManagedKubernetesService_CreateNodePool(t *testing.T) {
 			}(),
 			"name too long": func() CreateManagedKubernetesNodePoolRequest {
 				r := validReq
-				r.Name = strings.Repeat("a", managedKubernetesNameMaxLength+1)
+				r.Name = strings.Repeat("a", dns1123LabelMaxLength+1)
 				return r
 			}(),
 			"negative replicas": func() CreateManagedKubernetesNodePoolRequest {
@@ -481,7 +488,7 @@ func TestManagedKubernetesService_CreateNodePool(t *testing.T) {
 		}
 
 		for name, req := range cases {
-			pool, err := client.ManagedKubernetes.CreateNodePool(context.Background(), "FIN-03", "my-cluster", req)
+			pool, err := client.ManagedKubernetes.CreateNodePool(context.Background(), "mkc_7qk2m9xb", req)
 			if err == nil {
 				t.Errorf("%s: expected validation error, got nil", name)
 			}
@@ -498,7 +505,7 @@ func TestManagedKubernetesService_UpdateNodePool(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodPatch, "/mk8sclusters/FIN-03/my-cluster/pools/cpu-workers", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodPatch, "/mk8s/mkc_7qk2m9xb/pools/mkp_3hd8w2ra", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("mock JSON operation failed: %v", err)
@@ -516,7 +523,7 @@ func TestManagedKubernetesService_UpdateNodePool(t *testing.T) {
 
 	t.Run("scale to zero", func(t *testing.T) {
 		zero := 0
-		pool, err := client.ManagedKubernetes.UpdateNodePool(context.Background(), "FIN-03", "my-cluster", "cpu-workers", UpdateManagedKubernetesNodePoolRequest{
+		pool, err := client.ManagedKubernetes.UpdateNodePool(context.Background(), "mkc_7qk2m9xb", "mkp_3hd8w2ra", UpdateManagedKubernetesNodePoolRequest{
 			Replicas: &zero,
 		})
 		if err != nil {
@@ -527,10 +534,14 @@ func TestManagedKubernetesService_UpdateNodePool(t *testing.T) {
 		}
 	})
 
-	t.Run("nil replicas rejected", func(t *testing.T) {
-		_, err := client.ManagedKubernetes.UpdateNodePool(context.Background(), "FIN-03", "my-cluster", "cpu-workers", UpdateManagedKubernetesNodePoolRequest{})
-		if err == nil {
-			t.Error("expected validation error, got nil")
+	t.Run("empty update rejected", func(t *testing.T) {
+		for name, req := range map[string]UpdateManagedKubernetesNodePoolRequest{
+			"zero value": {},
+			"empty maps": {Labels: map[string]string{}, Annotations: map[string]string{}},
+		} {
+			if _, err := client.ManagedKubernetes.UpdateNodePool(context.Background(), "mkc_7qk2m9xb", "mkp_3hd8w2ra", req); err == nil {
+				t.Errorf("%s: expected validation error, got nil", name)
+			}
 		}
 	})
 }
@@ -541,19 +552,19 @@ func TestManagedKubernetesService_DeleteNodePool(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/my-cluster/pools/cpu-workers", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodDelete, "/mk8s/mkc_7qk2m9xb/pools/mkp_3hd8w2ra", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 
 	t.Run("delete pool", func(t *testing.T) {
-		if err := client.ManagedKubernetes.DeleteNodePool(context.Background(), "FIN-03", "my-cluster", "cpu-workers"); err != nil {
+		if err := client.ManagedKubernetes.DeleteNodePool(context.Background(), "mkc_7qk2m9xb", "mkp_3hd8w2ra"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 }
 
 const testKubeconfigReadyJSON = `{
-	"id": "my-cluster-kc-def34",
+	"id": "mkk_5tn1c4pz",
 	"display_name": "alice-laptop",
 	"common_name": "alice",
 	"groups": ["system:masters"],
@@ -568,16 +579,16 @@ func TestManagedKubernetesService_ListKubeconfigs(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster/kubeconfigs", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb/kubeconfigs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(`[
 			{
-				"id": "my-cluster-kc-abc12",
+				"id": "mkk_8rw3j6qd",
 				"common_name": "bob",
 				"status": "pending"
 			},
 			{
-				"id": "my-cluster-kc-def34",
+				"id": "mkk_5tn1c4pz",
 				"display_name": "alice-laptop",
 				"common_name": "alice",
 				"groups": ["system:masters"],
@@ -590,7 +601,7 @@ func TestManagedKubernetesService_ListKubeconfigs(t *testing.T) {
 	})
 
 	t.Run("list kubeconfigs", func(t *testing.T) {
-		kubeconfigs, err := client.ManagedKubernetes.ListKubeconfigs(context.Background(), "FIN-03", "my-cluster")
+		kubeconfigs, err := client.ManagedKubernetes.ListKubeconfigs(context.Background(), "mkc_7qk2m9xb")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -600,7 +611,7 @@ func TestManagedKubernetesService_ListKubeconfigs(t *testing.T) {
 		}
 
 		pending := kubeconfigs[0]
-		if pending.ID != "my-cluster-kc-abc12" || pending.Status != ManagedKubernetesKubeconfigStatusPending {
+		if pending.ID != "mkk_8rw3j6qd" || pending.Status != ManagedKubernetesKubeconfigStatusPending {
 			t.Errorf("unexpected kubeconfig: %+v", pending)
 		}
 		if pending.NotAfter != nil || pending.Kubeconfig != "" {
@@ -623,7 +634,7 @@ func TestManagedKubernetesService_GetKubeconfig(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster/kubeconfigs/my-cluster-kc-def34", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb/kubeconfigs/mkk_5tn1c4pz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if _, err := w.Write([]byte(testKubeconfigReadyJSON)); err != nil {
 			t.Errorf("write mock response: %v", err)
@@ -631,7 +642,7 @@ func TestManagedKubernetesService_GetKubeconfig(t *testing.T) {
 	})
 
 	t.Run("get kubeconfig", func(t *testing.T) {
-		kubeconfig, err := client.ManagedKubernetes.GetKubeconfig(context.Background(), "FIN-03", "my-cluster", "my-cluster-kc-def34")
+		kubeconfig, err := client.ManagedKubernetes.GetKubeconfig(context.Background(), "mkc_7qk2m9xb", "mkk_5tn1c4pz")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -658,7 +669,7 @@ func TestManagedKubernetesService_CreateKubeconfig(t *testing.T) {
 	client := NewTestClient(t, mockServer)
 
 	strictChecks := true
-	mockServer.SetHandler(http.MethodPost, "/mk8sclusters/FIN-03/my-cluster/kubeconfigs", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodPost, "/mk8s/mkc_7qk2m9xb/kubeconfigs", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("mock JSON operation failed: %v", err)
@@ -679,7 +690,7 @@ func TestManagedKubernetesService_CreateKubeconfig(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		if _, err := w.Write([]byte(`{
-			"id": "my-cluster-kc-abc12",
+			"id": "mkk_8rw3j6qd",
 			"common_name": "alice",
 			"status": "pending"
 		}`)); err != nil {
@@ -693,7 +704,7 @@ func TestManagedKubernetesService_CreateKubeconfig(t *testing.T) {
 	}
 
 	t.Run("create kubeconfig", func(t *testing.T) {
-		kubeconfig, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "FIN-03", "my-cluster", validReq)
+		kubeconfig, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "mkc_7qk2m9xb", validReq)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -707,7 +718,7 @@ func TestManagedKubernetesService_CreateKubeconfig(t *testing.T) {
 		strictChecks = false
 		defer func() { strictChecks = true }()
 
-		_, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "FIN-03", "my-cluster", CreateManagedKubernetesKubeconfigRequest{
+		_, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "mkc_7qk2m9xb", CreateManagedKubernetesKubeconfigRequest{
 			CommonName:  "alice",
 			Groups:      []string{"system:masters", "viewers"},
 			DisplayName: "alice-laptop",
@@ -745,7 +756,7 @@ func TestManagedKubernetesService_CreateKubeconfig(t *testing.T) {
 		}
 
 		for name, req := range cases {
-			kubeconfig, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "FIN-03", "my-cluster", req)
+			kubeconfig, err := client.ManagedKubernetes.CreateKubeconfig(context.Background(), "mkc_7qk2m9xb", req)
 			if err == nil {
 				t.Errorf("%s: expected validation error, got nil", name)
 			}
@@ -762,12 +773,12 @@ func TestManagedKubernetesService_DeleteKubeconfig(t *testing.T) {
 
 	client := NewTestClient(t, mockServer)
 
-	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/my-cluster/kubeconfigs/my-cluster-kc-def34", func(w http.ResponseWriter, r *http.Request) {
+	mockServer.SetHandler(http.MethodDelete, "/mk8s/mkc_7qk2m9xb/kubeconfigs/mkk_5tn1c4pz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 
 	t.Run("delete kubeconfig", func(t *testing.T) {
-		if err := client.ManagedKubernetes.DeleteKubeconfig(context.Background(), "FIN-03", "my-cluster", "my-cluster-kc-def34"); err != nil {
+		if err := client.ManagedKubernetes.DeleteKubeconfig(context.Background(), "mkc_7qk2m9xb", "mkk_5tn1c4pz"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -790,11 +801,11 @@ func TestManagedKubernetesService_ErrorHandling(t *testing.T) {
 	}
 
 	notFound := `{"code": "not_found", "message": "cluster not found", "details": {"reason": "cluster_not_found"}}`
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/no-cluster", respond(http.StatusNotFound, notFound))
-	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/no-cluster", respond(http.StatusNotFound, notFound))
-	mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/my-cluster/pools/no-pool",
+	mockServer.SetHandler(http.MethodGet, "/mk8s/no-cluster", respond(http.StatusNotFound, notFound))
+	mockServer.SetHandler(http.MethodDelete, "/mk8s/no-cluster", respond(http.StatusNotFound, notFound))
+	mockServer.SetHandler(http.MethodGet, "/mk8s/mkc_7qk2m9xb/pools/no-pool",
 		respond(http.StatusNotFound, `{"code": "not_found", "message": "pool not found"}`))
-	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/deleting-cluster",
+	mockServer.SetHandler(http.MethodDelete, "/mk8s/deleting-cluster",
 		respond(http.StatusConflict, `{"code": "conflict", "message": "cluster is being deleted", "details": {"reason": "cluster_deleting"}}`))
 
 	asAPIError := func(t *testing.T, err error) *APIError {
@@ -807,7 +818,7 @@ func TestManagedKubernetesService_ErrorHandling(t *testing.T) {
 	}
 
 	t.Run("get missing cluster", func(t *testing.T) {
-		_, err := client.ManagedKubernetes.Get(context.Background(), "FIN-03", "no-cluster")
+		_, err := client.ManagedKubernetes.Get(context.Background(), "no-cluster")
 		apiErr := asAPIError(t, err)
 		if apiErr.StatusCode != http.StatusNotFound || apiErr.Code != "not_found" || apiErr.Message != "cluster not found" ||
 			apiErr.Details != `{"reason":"cluster_not_found"}` {
@@ -816,14 +827,14 @@ func TestManagedKubernetesService_ErrorHandling(t *testing.T) {
 	})
 
 	t.Run("delete already deleted cluster", func(t *testing.T) {
-		err := client.ManagedKubernetes.Delete(context.Background(), "FIN-03", "no-cluster")
+		err := client.ManagedKubernetes.Delete(context.Background(), "no-cluster")
 		if apiErr := asAPIError(t, err); apiErr.StatusCode != http.StatusNotFound {
 			t.Errorf("expected status 404, got %+v", apiErr)
 		}
 	})
 
 	t.Run("get missing node pool", func(t *testing.T) {
-		_, err := client.ManagedKubernetes.GetNodePool(context.Background(), "FIN-03", "my-cluster", "no-pool")
+		_, err := client.ManagedKubernetes.GetNodePool(context.Background(), "mkc_7qk2m9xb", "no-pool")
 		apiErr := asAPIError(t, err)
 		if apiErr.StatusCode != http.StatusNotFound || apiErr.Message != "pool not found" {
 			t.Errorf("unexpected error: %+v", apiErr)
@@ -831,7 +842,7 @@ func TestManagedKubernetesService_ErrorHandling(t *testing.T) {
 	})
 
 	t.Run("conflict with reason", func(t *testing.T) {
-		err := client.ManagedKubernetes.Delete(context.Background(), "FIN-03", "deleting-cluster")
+		err := client.ManagedKubernetes.Delete(context.Background(), "deleting-cluster")
 		apiErr := asAPIError(t, err)
 		if apiErr.StatusCode != http.StatusConflict || apiErr.Code != "conflict" || apiErr.Details != `{"reason":"cluster_deleting"}` {
 			t.Errorf("unexpected error: %+v", apiErr)
@@ -857,8 +868,8 @@ func TestManagedKubernetesCreateRequests_NameLengthBoundaries(t *testing.T) {
 		length  int
 		wantErr bool
 	}{
-		{length: 30, wantErr: false},
-		{length: 31, wantErr: true},
+		{length: 63, wantErr: false},
+		{length: 64, wantErr: true},
 	} {
 		name := strings.Repeat("a", tc.length)
 
@@ -885,28 +896,19 @@ func TestManagedKubernetesService_PathValidation(t *testing.T) {
 		name string
 		call func() error
 	}{
-		{"empty location", func() error { _, err := client.ManagedKubernetes.Get(ctx, "", "my-cluster"); return err }},
-		{"dot location", func() error { _, err := client.ManagedKubernetes.Get(ctx, ".", "my-cluster"); return err }},
-		{"dot-dot location", func() error { _, err := client.ManagedKubernetes.Get(ctx, "..", "my-cluster"); return err }},
-		{"empty cluster", func() error { _, err := client.ManagedKubernetes.Get(ctx, "FIN-03", ""); return err }},
-		{"cluster with slash", func() error { _, err := client.ManagedKubernetes.Get(ctx, "FIN-03", "a/b"); return err }},
-		{"cluster dot-dot", func() error { return client.ManagedKubernetes.Delete(ctx, "FIN-03", "..") }},
-		{"cluster with query", func() error { _, err := client.ManagedKubernetes.Get(ctx, "FIN-03", "a?x=1"); return err }},
-		{"cluster uppercase", func() error { _, err := client.ManagedKubernetes.Get(ctx, "FIN-03", "MyCluster"); return err }},
-		{"cluster too long", func() error {
-			_, err := client.ManagedKubernetes.Get(ctx, "FIN-03", strings.Repeat("a", 64))
-			return err
-		}},
-		{"empty pool", func() error { _, err := client.ManagedKubernetes.GetNodePool(ctx, "FIN-03", "c", ""); return err }},
-		{"pool traversal", func() error {
-			_, err := client.ManagedKubernetes.GetNodePool(ctx, "FIN-03", "c", "../../other")
-			return err
-		}},
-		{"pool too long", func() error {
-			return client.ManagedKubernetes.DeleteNodePool(ctx, "FIN-03", "c", strings.Repeat("a", 64))
-		}},
-		{"empty kubeconfig id", func() error { _, err := client.ManagedKubernetes.GetKubeconfig(ctx, "FIN-03", "c", ""); return err }},
-		{"dot-dot kubeconfig id", func() error { return client.ManagedKubernetes.DeleteKubeconfig(ctx, "FIN-03", "c", "..") }},
+		{"empty cluster", func() error { _, err := client.ManagedKubernetes.Get(ctx, ""); return err }},
+		{"dot cluster", func() error { _, err := client.ManagedKubernetes.Get(ctx, "."); return err }},
+		{"cluster dot-dot", func() error { return client.ManagedKubernetes.Delete(ctx, "..") }},
+		{"reserved versions", func() error { _, err := client.ManagedKubernetes.Get(ctx, "versions"); return err }},
+		{"reserved enabled_locations", func() error { return client.ManagedKubernetes.Delete(ctx, "enabled_locations") }},
+		{"reserved cluster of pools", func() error { _, err := client.ManagedKubernetes.ListNodePools(ctx, "versions"); return err }},
+		{"empty cluster of pools", func() error { _, err := client.ManagedKubernetes.ListNodePools(ctx, ""); return err }},
+		{"empty pool", func() error { _, err := client.ManagedKubernetes.GetNodePool(ctx, "mkc_c", ""); return err }},
+		{"dot-dot pool", func() error { return client.ManagedKubernetes.DeleteNodePool(ctx, "mkc_c", "..") }},
+		{"empty kubeconfig id", func() error { _, err := client.ManagedKubernetes.GetKubeconfig(ctx, "mkc_c", ""); return err }},
+		{"dot-dot kubeconfig id", func() error { return client.ManagedKubernetes.DeleteKubeconfig(ctx, "mkc_c", "..") }},
+		{"legacy empty location", func() error { return client.ManagedKubernetes.DeleteLegacyCluster(ctx, "", "my-cluster") }},
+		{"legacy dot-dot name", func() error { return client.ManagedKubernetes.DeleteLegacyCluster(ctx, "FIN-03", "..") }},
 	}
 
 	for _, tc := range cases {
@@ -922,42 +924,27 @@ func TestManagedKubernetesService_PathValidation(t *testing.T) {
 		})
 	}
 
-	// The API checks the 30-character limit on create only, so paths of
-	// existing resources with longer names must still be sent.
-	t.Run("names over the create limit are sent", func(t *testing.T) {
-		longCluster := strings.Repeat("c", managedKubernetesNameMaxLength+1)
-		longPool := strings.Repeat("p", managedKubernetesNameMaxLength+1)
-
-		var clusterHit, poolHit bool
-		mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/"+longCluster, func(w http.ResponseWriter, r *http.Request) {
-			clusterHit = true
+	// A v1 cluster's plain name is sent as is: the API resolves it.
+	t.Run("legacy cluster name is sent", func(t *testing.T) {
+		hit := false
+		mockServer.SetHandler(http.MethodGet, "/mk8s/my-old-cluster", func(w http.ResponseWriter, r *http.Request) {
+			hit = true
 			w.Header().Set("Content-Type", "application/json")
 			if _, err := w.Write([]byte(testClusterJSON)); err != nil {
 				t.Errorf("write mock response: %v", err)
 			}
 		})
-		mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN-03/"+longCluster+"/pools/"+longPool, func(w http.ResponseWriter, r *http.Request) {
-			poolHit = true
-			w.Header().Set("Content-Type", "application/json")
-			if _, err := w.Write([]byte(testPoolJSON)); err != nil {
-				t.Errorf("write mock response: %v", err)
-			}
-		})
-
-		if _, err := client.ManagedKubernetes.Get(ctx, "FIN-03", longCluster); err != nil {
-			t.Fatalf("Get with a %d-character cluster name: %v", len(longCluster), err)
+		if _, err := client.ManagedKubernetes.Get(ctx, "my-old-cluster"); err != nil {
+			t.Fatalf("Get with a legacy cluster name: %v", err)
 		}
-		if _, err := client.ManagedKubernetes.GetNodePool(ctx, "FIN-03", longCluster, longPool); err != nil {
-			t.Fatalf("GetNodePool with a %d-character pool name: %v", len(longPool), err)
-		}
-		if !clusterHit || !poolHit {
-			t.Errorf("expected both requests to reach the server (cluster=%v, pool=%v)", clusterHit, poolHit)
+		if !hit {
+			t.Error("expected the request to reach the server")
 		}
 	})
 
 	t.Run("segments are escaped", func(t *testing.T) {
 		var escapedPath string
-		mockServer.SetHandler(http.MethodGet, "/mk8sclusters/FIN 03/c/kubeconfigs/a/b", func(w http.ResponseWriter, r *http.Request) {
+		mockServer.SetHandler(http.MethodGet, "/mk8s/a b/kubeconfigs/a/b", func(w http.ResponseWriter, r *http.Request) {
 			escapedPath = r.URL.EscapedPath()
 			w.Header().Set("Content-Type", "application/json")
 			if _, err := w.Write([]byte(testKubeconfigReadyJSON)); err != nil {
@@ -965,60 +952,45 @@ func TestManagedKubernetesService_PathValidation(t *testing.T) {
 			}
 		})
 
-		if _, err := client.ManagedKubernetes.GetKubeconfig(ctx, "FIN 03", "c", "a/b"); err != nil {
+		if _, err := client.ManagedKubernetes.GetKubeconfig(ctx, "a b", "a/b"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if want := "/mk8sclusters/FIN%2003/c/kubeconfigs/a%2Fb"; escapedPath != want {
+		if want := "/mk8s/a%20b/kubeconfigs/a%2Fb"; escapedPath != want {
 			t.Errorf("escaped path = %q, want %q", escapedPath, want)
 		}
 	})
 }
 
-func TestManagedKubernetesKubeconfig_FormatRedactsKubeconfig(t *testing.T) {
-	const secret = "PRIVATE-KEY-MATERIAL"
-	kc := ManagedKubernetesKubeconfig{ID: "kc-1", CommonName: "alice", Status: ManagedKubernetesKubeconfigStatusReady, Kubeconfig: secret}
+func TestManagedKubernetesService_DeleteLegacyCluster(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
 
-	outputs := map[string]string{
-		"%v value":   fmt.Sprintf("%v", kc),
-		"%+v value":  fmt.Sprintf("%+v", kc),
-		"%#v value":  fmt.Sprintf("%#v", kc),
-		"%s value":   fmt.Sprintf("%s", kc),
-		"%v pointer": fmt.Sprintf("%v", &kc),
-		"%#v ptr":    fmt.Sprintf("%#v", &kc),
-		"%v slice":   fmt.Sprintf("%v", []ManagedKubernetesKubeconfig{kc}),
-		"%v wrapped": fmt.Errorf("failed: %v", kc).Error(),
-		"%d value":   fmt.Sprintf("%d", kc),
-		"%q value":   fmt.Sprintf("%q", kc),
-		"%x value":   fmt.Sprintf("%x", kc),
-		"%10v value": fmt.Sprintf("%10v", kc),
-		"%d pointer": fmt.Sprintf("%d", &kc),
-		"%d slice":   fmt.Sprintf("%d", []ManagedKubernetesKubeconfig{kc}),
+	client := NewTestClient(t, mockServer)
+
+	hit := false
+	mockServer.SetHandler(http.MethodDelete, "/mk8sclusters/FIN-03/my-old-cluster", func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	if err := client.ManagedKubernetes.DeleteLegacyCluster(context.Background(), "FIN-03", "my-old-cluster"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	hexSecret := fmt.Sprintf("%x", secret)
-	for name, out := range outputs {
-		if strings.Contains(out, secret) || strings.Contains(out, hexSecret) {
-			t.Errorf("%s leaks the kubeconfig: %s", name, out)
+	if !hit {
+		t.Error("expected DELETE on the v1 path")
+	}
+}
+
+func TestManagedKubernetesCluster_IsLegacy(t *testing.T) {
+	for id, want := range map[string]bool{
+		"mkc_7qk2m9xb": false,
+		"my-cluster":   true,
+		"mkc-7qk2m9xb": true,
+		"":             true,
+	} {
+		if got := (ManagedKubernetesCluster{ID: id}).IsLegacy(); got != want {
+			t.Errorf("IsLegacy(%q) = %v, want %v", id, got, want)
 		}
-		readable := !strings.HasPrefix(name, "%d") && !strings.HasPrefix(name, "%x")
-		if readable && (!strings.Contains(out, "kc-1") || !strings.Contains(out, "[REDACTED]")) {
-			t.Errorf("%s should show the ID and a redaction marker, got: %s", name, out)
-		}
-	}
-
-	if got := fmt.Sprintf("%#v", kc); !strings.HasPrefix(got, "verda.ManagedKubernetesKubeconfig{") {
-		t.Errorf("%%#v should name the public type, got %s", got)
-	}
-
-	if out := fmt.Sprintf("%v", ManagedKubernetesKubeconfig{ID: "kc-2"}); strings.Contains(out, "[REDACTED]") {
-		t.Errorf("an empty kubeconfig should not show a redaction marker, got %s", out)
-	}
-
-	body, err := json.Marshal(kc)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(body), secret) {
-		t.Errorf("JSON encoding must keep the kubeconfig, got %s", body)
 	}
 }
 
@@ -1115,5 +1087,119 @@ func TestCompareKubernetesVersions(t *testing.T) {
 		if got := CompareKubernetesVersions(tc.b, tc.a); got != -tc.want {
 			t.Errorf("CompareKubernetesVersions(%q, %q) = %d, want %d", tc.b, tc.a, got, -tc.want)
 		}
+	}
+}
+
+func TestCreateManagedKubernetesNodePoolRequest_ReplicaBounds(t *testing.T) {
+	n := func(v int) *int { return &v }
+	base := CreateManagedKubernetesNodePoolRequest{Name: "p", InstanceType: "CPU.4V.16", SSHKeyIDs: []string{"key_1"}}
+
+	for name, tc := range map[string]struct {
+		mutate  func(*CreateManagedKubernetesNodePoolRequest)
+		wantErr bool
+	}{
+		"no bounds": {func(*CreateManagedKubernetesNodePoolRequest) {}, false},
+		"within bounds": {func(r *CreateManagedKubernetesNodePoolRequest) {
+			r.Replicas, r.MinReplicas, r.MaxReplicas = n(2), n(1), n(4)
+		}, false},
+		"default replicas within bounds": {func(r *CreateManagedKubernetesNodePoolRequest) { r.MinReplicas, r.MaxReplicas = n(1), n(4) }, false},
+		"default replicas below min":     {func(r *CreateManagedKubernetesNodePoolRequest) { r.MinReplicas, r.MaxReplicas = n(2), n(4) }, true},
+		"default replicas above max":     {func(r *CreateManagedKubernetesNodePoolRequest) { r.InfiniBand, r.MaxReplicas = true, n(0) }, true},
+		"min above max":                  {func(r *CreateManagedKubernetesNodePoolRequest) { r.MinReplicas, r.MaxReplicas = n(5), n(2) }, true},
+		"replicas below min":             {func(r *CreateManagedKubernetesNodePoolRequest) { r.Replicas, r.MinReplicas = n(1), n(2) }, true},
+		"replicas above max":             {func(r *CreateManagedKubernetesNodePoolRequest) { r.Replicas, r.MaxReplicas = n(5), n(4) }, true},
+		"negative min":                   {func(r *CreateManagedKubernetesNodePoolRequest) { r.MinReplicas = n(-1) }, true},
+		"infiniband without max":         {func(r *CreateManagedKubernetesNodePoolRequest) { r.InfiniBand = true }, true},
+		"infiniband with max":            {func(r *CreateManagedKubernetesNodePoolRequest) { r.InfiniBand, r.MaxReplicas = true, n(4) }, false},
+		"scale to zero with min zero":    {func(r *CreateManagedKubernetesNodePoolRequest) { r.Replicas, r.MinReplicas = n(0), n(0) }, false},
+	} {
+		req := base
+		tc.mutate(&req)
+		if err := req.Validate(); (err != nil) != tc.wantErr {
+			t.Errorf("%s: Validate() error = %v, wantErr %v", name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestManagedKubernetesService_UpdateLabels(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+
+	client := NewTestClient(t, mockServer)
+
+	var clusterBody, poolBody map[string]any
+	decode := func(dst *map[string]any, resp string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(resp)); err != nil {
+				t.Errorf("write mock response: %v", err)
+			}
+		}
+	}
+	mockServer.SetHandler(http.MethodPatch, "/mk8s/mkc_7qk2m9xb", decode(&clusterBody, testClusterJSON))
+	mockServer.SetHandler(http.MethodPatch, "/mk8s/mkc_7qk2m9xb/pools/mkp_3hd8w2ra", decode(&poolBody, testPoolJSON))
+
+	labels := map[string]string{"team": "ml"}
+	if _, err := client.ManagedKubernetes.Update(context.Background(), "mkc_7qk2m9xb", UpdateManagedKubernetesClusterRequest{Labels: labels}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if _, err := client.ManagedKubernetes.UpdateNodePool(context.Background(), "mkc_7qk2m9xb", "mkp_3hd8w2ra", UpdateManagedKubernetesNodePoolRequest{Labels: labels}); err != nil {
+		t.Fatalf("UpdateNodePool: %v", err)
+	}
+	for name, body := range map[string]map[string]any{"cluster": clusterBody, "pool": poolBody} {
+		if len(body) != 1 || fmt.Sprint(body["labels"]) != "map[team:ml]" {
+			t.Errorf("%s update body = %v, want only labels", name, body)
+		}
+	}
+}
+
+func TestManagedKubernetesKubeconfig_FormatRedactsKubeconfig(t *testing.T) {
+	const secret = "PRIVATE-KEY-MATERIAL"
+	kc := ManagedKubernetesKubeconfig{ID: "kc-1", CommonName: "alice", Status: ManagedKubernetesKubeconfigStatusReady, Kubeconfig: secret}
+
+	outputs := map[string]string{
+		"%v value":   fmt.Sprintf("%v", kc),
+		"%+v value":  fmt.Sprintf("%+v", kc),
+		"%#v value":  fmt.Sprintf("%#v", kc),
+		"%s value":   fmt.Sprintf("%s", kc),
+		"%v pointer": fmt.Sprintf("%v", &kc),
+		"%#v ptr":    fmt.Sprintf("%#v", &kc),
+		"%v slice":   fmt.Sprintf("%v", []ManagedKubernetesKubeconfig{kc}),
+		"%v wrapped": fmt.Errorf("failed: %v", kc).Error(),
+		"%d value":   fmt.Sprintf("%d", kc),
+		"%q value":   fmt.Sprintf("%q", kc),
+		"%x value":   fmt.Sprintf("%x", kc),
+		"%10v value": fmt.Sprintf("%10v", kc),
+		"%d pointer": fmt.Sprintf("%d", &kc),
+		"%d slice":   fmt.Sprintf("%d", []ManagedKubernetesKubeconfig{kc}),
+	}
+	hexSecret := fmt.Sprintf("%x", secret)
+	for name, out := range outputs {
+		if strings.Contains(out, secret) || strings.Contains(out, hexSecret) {
+			t.Errorf("%s leaks the kubeconfig: %s", name, out)
+		}
+		readable := !strings.HasPrefix(name, "%d") && !strings.HasPrefix(name, "%x")
+		if readable && (!strings.Contains(out, "kc-1") || !strings.Contains(out, "[REDACTED]")) {
+			t.Errorf("%s should show the ID and a redaction marker, got: %s", name, out)
+		}
+	}
+
+	if got := fmt.Sprintf("%#v", kc); !strings.HasPrefix(got, "verda.ManagedKubernetesKubeconfig{") {
+		t.Errorf("%%#v should name the public type, got %s", got)
+	}
+
+	if out := fmt.Sprintf("%v", ManagedKubernetesKubeconfig{ID: "kc-2"}); strings.Contains(out, "[REDACTED]") {
+		t.Errorf("an empty kubeconfig should not show a redaction marker, got %s", out)
+	}
+
+	body, err := json.Marshal(kc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), secret) {
+		t.Errorf("JSON encoding must keep the kubeconfig, got %s", body)
 	}
 }

@@ -495,9 +495,10 @@ if len(versions) == 0 {
     return errors.New("no active Kubernetes version in FIN-03")
 }
 
-// Create a cluster on an existing private network and subnet (see Private Networks)
+// Create a cluster on an existing private network and subnet (see Private Networks).
+// The API generates the cluster's ID ("mkc_…"); Name becomes its DisplayName.
 cluster, err := client.ManagedKubernetes.Create(ctx, verda.CreateManagedKubernetesClusterRequest{
-    Name:              "my-cluster", // DNS-1123 label, max 30 characters
+    Name:              "my-cluster", // DNS-1123 label, unique in the project
     KubernetesVersion: versions[0].Version,
     Location:          "FIN-03",
     NetworkID:         network.ID,
@@ -506,17 +507,17 @@ cluster, err := client.ManagedKubernetes.Create(ctx, verda.CreateManagedKubernet
     ServiceCIDR:       "10.200.0.0/16", // must not overlap PodCIDR
 })
 
-// Add workers
+// Add workers; every call below addresses the cluster by its ID
 replicas := 3
-pool, err := client.ManagedKubernetes.CreateNodePool(ctx, "FIN-03", "my-cluster", verda.CreateManagedKubernetesNodePoolRequest{
-    Name:         "cpu-workers", // DNS-1123 label, max 30 characters
+pool, err := client.ManagedKubernetes.CreateNodePool(ctx, cluster.ID, verda.CreateManagedKubernetesNodePoolRequest{
+    Name:         "cpu-workers", // DNS-1123 label, unique in the cluster; pool.ID is "mkp_…"
     Replicas:     &replicas,
     InstanceType: "CPU.4V.16G",
     SSHKeyIDs:    []string{sshKeyID},
 })
 
 // Issue a kubeconfig; it is created pending, so poll until it is ready
-kc, err := client.ManagedKubernetes.CreateKubeconfig(ctx, "FIN-03", "my-cluster", verda.CreateManagedKubernetesKubeconfigRequest{
+kc, err := client.ManagedKubernetes.CreateKubeconfig(ctx, cluster.ID, verda.CreateManagedKubernetesKubeconfigRequest{
     CommonName: "alice",
     Groups:     []string{"system:masters"}, // cluster-admin
     Duration:   "720h",
@@ -532,7 +533,7 @@ for kc.Status != verda.ManagedKubernetesKubeconfigStatusReady {
         return pollCtx.Err()
     case <-time.After(5 * time.Second):
     }
-    if kc, err = client.ManagedKubernetes.GetKubeconfig(pollCtx, "FIN-03", "my-cluster", kc.ID); err != nil {
+    if kc, err = client.ManagedKubernetes.GetKubeconfig(pollCtx, cluster.ID, kc.ID); err != nil {
         return err
     }
 }
@@ -551,8 +552,13 @@ if err := f.Close(); err != nil {
 }
 
 // Deletion is asynchronous: poll Get until it returns an *APIError with StatusCode 404
-err = client.ManagedKubernetes.Delete(ctx, "FIN-03", "my-cluster")
+err = client.ManagedKubernetes.Delete(ctx, cluster.ID)
 ```
+
+Clusters created through the deprecated v1 API (`/v1/mk8sclusters`) appear in `List` with
+`IsLegacy()` true. They have no generated ID; `ID` holds their plain name. The API resolves that name
+on v2 paths, so `Delete(ctx, cluster.ID)` removes them. `DeleteLegacyCluster(ctx, location, name)`
+deletes one through the v1 API instead, and is deprecated.
 
 `Kubeconfig` holds a client private key. The SDK redacts it when a kubeconfig is printed with a valid
 `fmt` verb (malformed directives such as `%w` outside `fmt.Errorf` bypass this; `go vet` reports them)

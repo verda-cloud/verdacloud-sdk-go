@@ -88,8 +88,13 @@ func TestSweepManagedKubernetesLeftovers(t *testing.T) {
 		t.Fatalf("List clusters: %v", err)
 	}
 	for _, c := range clusters {
-		if sweepable("cluster "+c.Location+"/"+c.Name, mk8sSweepClusterName, c.Name, c.CreatedAt) {
-			sweepCluster(ctx, t, client, c.Location, c.Name)
+		// A cluster left by a v1 run has no display name; its ID is its name.
+		name := c.DisplayName
+		if c.IsLegacy() {
+			name = c.ID
+		}
+		if sweepable("cluster "+c.ID+" ("+name+")", mk8sSweepClusterName, name, c.CreatedAt) {
+			sweepCluster(ctx, t, client, c.ID)
 		}
 	}
 
@@ -120,29 +125,29 @@ func TestSweepManagedKubernetesLeftovers(t *testing.T) {
 
 // sweepCluster deletes the cluster's kubeconfigs and node pools, then the
 // cluster, and waits for each to be gone.
-func sweepCluster(ctx context.Context, t *testing.T, client *verda.Client, location, name string) {
+func sweepCluster(ctx context.Context, t *testing.T, client *verda.Client, id string) {
 	t.Helper()
 
-	t.Logf("sweep: deleting cluster %s/%s", location, name)
-	cleanupKubeconfigs(ctx, t, client, location, name, "")
+	t.Logf("sweep: deleting cluster %s", id)
+	cleanupKubeconfigs(ctx, t, client, id, "")
 	pools, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.ListNodePools(c, location, name)
+		return client.ManagedKubernetes.ListNodePools(c, id)
 	})
 	if isAPIError(err, http.StatusNotFound, mk8sReasonClusterNotFound) {
 		return
 	}
 	if err != nil {
-		t.Errorf("sweep: list node pools of %s/%s: %v", location, name, err)
+		t.Errorf("sweep: list node pools of %s: %v", id, err)
 		return
 	}
 	for _, p := range pools {
-		if err := deleteNodePoolAndWait(ctx, t, client, location, name, p.Name, true); err != nil {
-			t.Errorf("sweep: node pool %s/%s/%s: %v", location, name, p.Name, err)
+		if err := deleteNodePoolAndWait(ctx, t, client, id, p.ID, true); err != nil {
+			t.Errorf("sweep: node pool %s/%s: %v", id, p.ID, err)
 			return
 		}
 	}
-	if err := deleteClusterAndWait(ctx, t, client, location, name, true); err != nil {
-		t.Errorf("sweep: cluster %s/%s: %v", location, name, err)
+	if err := deleteClusterAndWait(ctx, t, client, id, true); err != nil {
+		t.Errorf("sweep: cluster %s: %v", id, err)
 	}
 }
 
