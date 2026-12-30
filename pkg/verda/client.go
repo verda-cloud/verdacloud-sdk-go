@@ -348,11 +348,15 @@ func decodeResult(body []byte, result any) error {
 type doState struct {
 	attempts int
 	method   string // method of the latest attempt as sent
-	resp     *http.Response
-	body     []byte
-	apiErr   *APIError
-	lastErr  error // *transportError or *attemptError of the latest attempt
-	readErr  error
+	// sensitive is true once an attempt was sent to a sensitive path or a redirect
+	// led to one: error text of this call must stay out of logs, whatever path and
+	// error the middleware chain shows afterwards.
+	sensitive bool
+	resp      *http.Response
+	body      []byte
+	apiErr    *APIError
+	lastErr   error // *transportError or *attemptError of the latest attempt
+	readErr   error
 }
 
 // isPlainOutcome reports whether chainErr is the outcome of the latest attempt,
@@ -397,13 +401,15 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 		if attemptReq.URL != nil { // a middleware may have swapped in a request without one
 			origURL = attemptReq.URL.String()
 		}
+		st.sensitive = st.sensitive || isSensitivePath(origURL)
 
 		resp, err := hc.Do(attemptReq) //nolint:gosec // G704: SDK client - URL is configured by caller
 		failed := func(err error) *transportError {
+			st.sensitive = st.sensitive || isSensitiveURLError(err)
 			return &transportError{
 				err: err, writes: writes.Load(), redirected: track.redirected.Load(), redirectDenied: track.denied(err),
 				origURL: origURL, method: attemptReq.Method,
-				sensitive: isSensitivePath(origURL) || isSensitiveURLError(err),
+				sensitive: st.sensitive,
 			}
 		}
 		if err != nil {
@@ -411,6 +417,7 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 			return st.lastErr
 		}
 		st.resp = resp
+		st.sensitive = st.sensitive || isSensitivePath(answeredPath(resp))
 
 		body, readErr := readAndCloseResponseBody(resp)
 		if readErr != nil {
@@ -431,7 +438,7 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 				header:           resp.Header,
 				originalExchange: !track.redirected.Load() && resp.Request != nil && resp.Request.Response == nil,
 				method:           attemptReq.Method,
-				sensitive:        isSensitivePath(origURL) || (resp.Request != nil && resp.Request.URL != nil && isSensitivePath(resp.Request.URL.Path)),
+				sensitive:        st.sensitive,
 			}
 			return st.lastErr
 		}

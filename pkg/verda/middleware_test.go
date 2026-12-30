@@ -748,6 +748,10 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(apiError))
 	})
+	server.SetHandler(http.MethodPost, "/invalid", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(apiError))
+	})
 	server.SetHandler(http.MethodGet, "/response", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Set-Cookie", secret)
 		_, _ = w.Write([]byte(`{"jupyter_token":"` + secret + `","status":"running"}`))
@@ -760,6 +764,24 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 	}
 	AddDetailedDebugLogging(client)
 	if err := client.ContainerDeployments.CreateSecret(context.Background(), &CreateSecretRequest{Name: "test", Value: secret}); err == nil || !strings.Contains(err.Error(), "invalid input") {
+		t.Fatalf("expected API error, got %v", err)
+	}
+	// An error on a path that carries secrets may echo them: the caller gets it, the logs do not
+	secretLogs := strings.Join(logger.lines, "\n")
+	if !strings.Contains(secretLogs, "status 400 (details omitted)") {
+		t.Errorf("expected the status of the failed /secrets call in the logs: %s", secretLogs)
+	}
+	for _, unwanted := range []string{"invalid_request", "invalid input", "missing field"} {
+		if strings.Contains(secretLogs, unwanted) {
+			t.Errorf("error text %q of a /secrets call was logged: %s", unwanted, secretLogs)
+		}
+	}
+
+	invalidReq, err := client.NewRequest(context.Background(), http.MethodPost, "/invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(invalidReq, nil); err == nil || !strings.Contains(err.Error(), "invalid input") {
 		t.Fatalf("expected API error, got %v", err)
 	}
 	for _, want := range []string{"Response error code: invalid_request", "Error code: invalid_request", "invalid input", "missing field"} {

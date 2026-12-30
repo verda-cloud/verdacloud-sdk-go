@@ -715,21 +715,24 @@ func TestRetry_SensitivePathsDoNotLogErrorText(t *testing.T) {
 	const (
 		msgSecret    = "SECRET-IN-MESSAGE"
 		detailSecret = "SECRET-IN-DETAILS"
+		codeSecret   = "SECRET-IN-CODE"
 		rawSecret    = "SECRET-IN-RAW-BODY" //nolint:gosec // test marker, not a credential
 	)
 	bodies := map[string]string{
 		"message":      fmt.Sprintf(`{"code":"err","message":%q}`, msgSecret),
 		"details":      fmt.Sprintf(`{"code":"err","message":"failed","details":%q}`, detailSecret),
+		"code":         fmt.Sprintf(`{"code":%q,"message":"failed"}`, codeSecret),
 		"unrecognized": rawSecret,
 	}
-	markers := map[string]string{"message": msgSecret, "details": detailSecret, "unrecognized": rawSecret}
+	markers := map[string]string{"message": msgSecret, "details": detailSecret, "code": codeSecret, "unrecognized": rawSecret}
 
 	run := func(path, kind, method string) string {
 		logger := &syncLogger{}
-		client, _ := newRetryClientAt(t, path, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		client, _ := newRetryClientAt(t, path, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = fmt.Fprint(w, bodies[kind])
 		}, WithLogger(logger))
+		client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(2, time.Millisecond, logger))
 		AddDetailedDebugLogging(client)
 		req, err := client.NewRequest(context.Background(), method, path, nil)
 		if err != nil {
@@ -741,17 +744,29 @@ func TestRetry_SensitivePathsDoNotLogErrorText(t *testing.T) {
 		return logger.text()
 	}
 
+	paths := []string{
+		"/auth/token", // not /oauth2/token: the client signs in there
+		"/clusters/c1/kubeconfigs",
+		"/secrets",
+		"/file-secrets",
+		"/container-registry-credentials",
+		"/inference/api-keys",
+		"/container-deployments/d1/environment-variables",
+	}
+
 	for kind, marker := range markers {
-		for _, method := range []string{http.MethodGet, http.MethodPost} {
-			t.Run(kind+" "+method, func(t *testing.T) {
-				logs := run("/clusters/c1/kubeconfigs", kind, method)
-				if strings.Contains(logs, marker) {
-					t.Errorf("secret leaked into logs:\n%s", logs)
-				}
-				if !strings.Contains(logs, "/kubeconfigs") || !strings.Contains(logs, "500") {
-					t.Errorf("expected method, path and status to stay in the logs:\n%s", logs)
-				}
-			})
+		for _, path := range paths {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				t.Run(kind+" "+method+" "+path, func(t *testing.T) {
+					logs := run(path, kind, method)
+					if strings.Contains(logs, marker) {
+						t.Errorf("secret leaked into logs:\n%s", logs)
+					}
+					if !strings.Contains(logs, path) || !strings.Contains(logs, "500") {
+						t.Errorf("expected method, path and status to stay in the logs:\n%s", logs)
+					}
+				})
+			}
 		}
 		t.Run(kind+" control on a normal path", func(t *testing.T) {
 			if logs := run(retryTestPath, kind, http.MethodGet); !strings.Contains(logs, marker) {
@@ -1126,12 +1141,14 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 	const secret = "SECRET-IN-RAW-BODY" //nolint:gosec // test marker, not a credential
 	const sensitivePath = "/clusters/c1/kubeconfigs"
 
-	t.Run("a middleware swaps the URL and restores it after next", func(t *testing.T) {
+	swapURL := func(t *testing.T, bareError bool) {
+		t.Helper()
 		logger := &syncLogger{}
 		client, _ := newRetryClientAt(t, sensitivePath, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = fmt.Fprint(w, secret)
 		}, WithLogger(logger))
+		client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(1, time.Millisecond, logger))
 		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 			return func(ctx *RequestContext) error {
 				original := ctx.Request.URL
@@ -1139,7 +1156,12 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 				swapped.Path = sensitivePath
 				ctx.Request.URL = &swapped
 				defer func() { ctx.Request.URL = original }() // the outer loggers see a harmless path again
-				return next(ctx)
+				err := next(ctx)
+				var apiErr *APIError
+				if bareError && errors.As(err, &apiErr) {
+					return apiErr // without the SDK's record of the path
+				}
+				return err
 			}
 		})
 		req, err := client.NewRequest(context.Background(), http.MethodGet, "/harmless", nil)
@@ -1151,6 +1173,31 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 		}
 		if logs := logger.text(); strings.Contains(logs, secret) {
 			t.Errorf("secret leaked into logs:\n%s", logs)
+		}
+	}
+	t.Run("a middleware swaps the URL and restores it after next", func(t *testing.T) { swapURL(t, false) })
+	t.Run("the same middleware returns the bare APIError", func(t *testing.T) { swapURL(t, true) })
+
+	t.Run("a body is redacted by the rules of the path that answered", func(t *testing.T) {
+		for path, field := range map[string]string{"/inference/api-keys": "key", "/secrets": "value"} {
+			logger := &syncLogger{}
+			client, _ := newRetryClientAt(t, retryTestPath, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, path, http.StatusSeeOther)
+			}, WithLogger(logger))
+			AddDetailedDebugLogging(client)
+			client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != path {
+					return http.DefaultTransport.RoundTrip(r)
+				}
+				body := fmt.Sprintf(`{"name":"visible",%q:%q}`, field, secret)
+				return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if logs := logger.text(); strings.Contains(logs, secret) || !strings.Contains(logs, "visible") {
+				t.Errorf("%s: expected only %q to be redacted:\n%s", path, field, logs)
+			}
 		}
 	})
 

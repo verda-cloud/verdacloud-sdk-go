@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -151,9 +152,10 @@ func ResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				ctx.Request.Method, ctx.Request.Path, ctx.StatusCode, len(ctx.Body))
 
 			if ctx.Error != nil {
-				logger.Debug("Response error: %s", loggableError(isSensitiveResponse(ctx), ctx.Error))
+				sensitive := isSensitiveResponse(ctx)
+				logger.Debug("Response error: %s", loggableError(sensitive, ctx.Error))
 				var apiErr *APIError
-				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+				if !sensitive && errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
 					logger.Debug("Response error code: %s", apiErr.Code)
 				}
 			}
@@ -186,8 +188,10 @@ func CacheMiddleware() ResponseMiddleware {
 
 const redacted = "[REDACTED]"
 
-// redactDebugBody removes sensitive fields before a JSON body is logged.
-func redactDebugBody(body []byte, path string) string {
+// redactDebugBody removes sensitive fields before a JSON body is logged. Some
+// field names are sensitive only on some paths: pass every path the body may
+// belong to, because a middleware or a redirect can lead to another one.
+func redactDebugBody(body []byte, paths ...string) string {
 	if len(body) == 0 {
 		return "[empty]"
 	}
@@ -201,6 +205,8 @@ func redactDebugBody(body []byte, path string) string {
 	if decoder.Decode(new(any)) != io.EOF {
 		return "[invalid JSON body omitted]"
 	}
+	hasSecretValue := slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "/secrets") })
+	hasPlainKey := slices.ContainsFunc(paths, func(p string) bool { return strings.Contains(p, "/inference/api-keys") })
 	var redact func(any)
 	redact = func(v any) {
 		switch v := v.(type) {
@@ -214,8 +220,8 @@ func redactDebugBody(body []byte, path string) string {
 					name == "access_key_id", name == "secret_access_key", name == "startup_script", name == "script",
 					name == "host_data", name == "id_block", name == "id_auth",
 					name == "mr_config_id", name == "mr_owner", name == "mr_owner_config",
-					name == "value" && strings.HasSuffix(path, "/secrets"),
-					name == "key" && strings.Contains(path, "/inference/api-keys"):
+					name == "value" && hasSecretValue,
+					name == "key" && hasPlainKey:
 					v[key] = redacted
 				default:
 					redact(value)
@@ -270,7 +276,7 @@ func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 					data, readErr := io.ReadAll(body)
 					closeErr := body.Close()
 					if readErr == nil && closeErr == nil {
-						logger.Info("Request Body: %s", redactDebugBody(data, ctx.Path))
+						logger.Info("Request Body: %s", redactDebugBody(data, ctx.Path, requestPath(ctx.Request)))
 					} else {
 						logger.Info("Request Body: [unreadable body omitted]")
 					}
@@ -285,9 +291,26 @@ func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 	}
 }
 
-// sensitivePaths are path fragments whose error text non-debug log lines omit:
-// token requests carry credentials, and kubeconfig responses carry client private keys.
-var sensitivePaths = []string{"/token", "/kubeconfigs"}
+// sensitivePaths are path fragments whose error text and error code no log line
+// contains: requests or responses on these paths carry credentials, private keys
+// or secret values, and the API may echo them in an error.
+var sensitivePaths = []string{
+	"/token",
+	"/kubeconfigs",
+	"/secrets",
+	"/file-secrets",
+	"/container-registry-credentials",
+	"/inference/api-keys",
+	"/environment-variables",
+}
+
+// requestPath is the URL path of req, or "" when there is none.
+func requestPath(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	return req.URL.Path
+}
 
 func isSensitivePath(path string) bool {
 	for _, p := range sensitivePaths {
@@ -298,15 +321,14 @@ func isSensitivePath(path string) bool {
 	return false
 }
 
-// isSensitiveRequest checks both the path the middleware chain saw and the path of the request itself.
+// isSensitiveRequest checks the path the middleware chain saw, the path of the
+// request itself, and where Client.Do really sent it.
 func isSensitiveRequest(ctx *RequestContext) bool {
 	if ctx == nil {
 		return false
 	}
-	if isSensitivePath(ctx.Path) {
-		return true
-	}
-	return ctx.Request != nil && ctx.Request.URL != nil && isSensitivePath(ctx.Request.URL.Path)
+	return isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)) ||
+		(ctx.state != nil && ctx.state.sensitive)
 }
 
 // isSensitiveError reports whether the attempt behind err was sent to a sensitive
@@ -334,8 +356,16 @@ func isSensitiveResponse(ctx *ResponseContext) bool {
 	if ctx.Request != nil && isSensitiveRequest(ctx.Request) {
 		return true
 	}
-	resp := ctx.Response
-	return resp != nil && resp.Request != nil && resp.Request.URL != nil && isSensitivePath(resp.Request.URL.Path)
+	return isSensitivePath(answeredPath(ctx.Response))
+}
+
+// answeredPath is the path of the request that resp answers, which a redirect
+// may have changed, or "" when it is unknown.
+func answeredPath(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	return requestPath(resp.Request)
 }
 
 // loggableError renders err for a log line. On a sensitive path the error text
@@ -362,21 +392,21 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				logger.Info("Response Headers:")
 				logDebugHeaders(logger, ctx.Response.Header)
 			}
-			path := ""
+			paths := []string{answeredPath(ctx.Response)}
 			if ctx.Request != nil {
-				path = ctx.Request.Path
+				paths = append(paths, ctx.Request.Path)
 			}
 			sensitive := isSensitiveResponse(ctx)
 			if sensitive && ctx.Error != nil {
 				// Error bodies on sensitive paths may echo secrets in fields the redaction list does not know.
 				logger.Info("Response Body: [error body omitted]")
 			} else {
-				logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
+				logger.Info("Response Body: %s", redactDebugBody(ctx.Body, paths...))
 			}
 			if ctx.Error != nil {
 				logger.Info("Error: %s", loggableError(sensitive, ctx.Error))
 				var apiErr *APIError
-				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+				if !sensitive && errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
 					logger.Info("Error code: %s", apiErr.Code)
 				}
 			}
