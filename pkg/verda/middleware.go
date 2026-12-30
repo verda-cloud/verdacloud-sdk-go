@@ -51,6 +51,14 @@ func (ctx *RequestContext) Context() context.Context {
 	return ctx.Request.Context()
 }
 
+// attempts is the number of requests this call has sent so far.
+func (ctx *RequestContext) attempts() int {
+	if ctx.state == nil {
+		return 0
+	}
+	return ctx.state.attempts
+}
+
 type ResponseContext struct {
 	Request    *RequestContext
 	Response   *http.Response
@@ -72,11 +80,7 @@ func AuthenticationMiddleware() RequestMiddleware {
 		return func(ctx *RequestContext) error {
 			bearerToken, err := ctx.Client.Auth.GetBearerTokenContext(ctx.Context())
 			if err != nil {
-				var apiErr *APIError
-				if ctx.state != nil && errors.As(err, &apiErr) {
-					ctx.state.sensitive = true // the token endpoint may echo the client secret
-				}
-				return fmt.Errorf("failed to get authentication token: %w", err)
+				return tokenFailure(ctx, err)
 			}
 
 			if bearerToken == "" {
@@ -88,6 +92,15 @@ func AuthenticationMiddleware() RequestMiddleware {
 			return next(ctx)
 		}
 	}
+}
+
+// tokenFailure wraps an error of the token request, and keeps its text out of
+// the logs: the token endpoint may echo the client secret or the refresh token.
+func tokenFailure(ctx *RequestContext, err error) error {
+	if ctx.state != nil {
+		ctx.state.sensitive = true
+	}
+	return fmt.Errorf("failed to get authentication token: %w", err)
 }
 
 func ContentTypeMiddleware(contentType string) RequestMiddleware {

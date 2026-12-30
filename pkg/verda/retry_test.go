@@ -1219,7 +1219,8 @@ func TestRetry_EveryAttemptStartsFromTheSameRequest(t *testing.T) {
 			ctx.Request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(wrapped)), nil }
 			ctx.Request.Body, _ = ctx.Request.GetBody() //nolint:errcheck // cannot fail
 			ctx.Request.ContentLength = int64(len(wrapped))
-			ctx.Request.URL.RawQuery += "q"
+			ctx.Query.Add("q", "1")
+			ctx.Request.URL.RawQuery = ctx.Query.Encode()
 			ctx.Request.Header.Add("X-Direct", "1")
 			ctx.Headers.Add("X-Tag", "1")
 			return next(ctx)
@@ -1228,9 +1229,112 @@ func TestRetry_EveryAttemptStartsFromTheSameRequest(t *testing.T) {
 	if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, []byte("x"), nil); err == nil {
 		t.Fatal("expected an error")
 	}
-	want := `q <x> ["1"] ["1"]`
+	want := `q=1 <x> ["1"] ["1"]`
 	if !slices.Equal(seen, []string{want, want, want}) {
 		t.Errorf("attempts differ:\n%s", strings.Join(seen, "\n"))
+	}
+}
+
+func TestRetry_FailureBeforeTheSecondSendIsRetried(t *testing.T) {
+	client, hits := newRetryClient(t, 3, func(hit int, w http.ResponseWriter, _ *http.Request) {
+		if hit == 1 {
+			writeAPIError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		_, _ = fmt.Fprint(w, `{}`)
+	})
+	var passes int
+	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			if passes++; passes == 2 { // for example the token endpoint, when authentication runs after the retry
+				return &APIError{StatusCode: http.StatusServiceUnavailable, Message: "token endpoint busy"}
+			}
+			return next(ctx)
+		}
+	})
+	if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err != nil {
+		t.Errorf("expected the third pass to succeed, got %v", err)
+	}
+	if passes != 3 || hits.Load() != 2 {
+		t.Errorf("passes=%d, requests=%d", passes, hits.Load())
+	}
+}
+
+func TestRetry_OuterMiddlewareKeepsItsRequestAcrossRetries(t *testing.T) {
+	client, _ := newRetryClient(t, 0, func(hit int, w http.ResponseWriter, _ *http.Request) {
+		if hit == 1 {
+			writeAPIError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		_, _ = fmt.Fprint(w, `{}`)
+	})
+	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			u, header := ctx.Request.URL, ctx.Request.Header
+			u.RawQuery = "temporary=1"
+			header.Set("X-Temporary", "1")
+			defer func() { u.RawQuery = ""; header.Del("X-Temporary") }()
+			return next(ctx)
+		}
+	})
+	client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(1, time.Millisecond, nil))
+	req, err := client.NewRequest(context.Background(), http.MethodGet, retryTestPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if req.URL.RawQuery != "" || req.Header.Get("X-Temporary") != "" {
+		t.Errorf("the outer middleware could not undo its change: query=%q header=%q", req.URL.RawQuery, req.Header.Get("X-Temporary"))
+	}
+}
+
+// The body of an answered attempt may still be read, and fill the trailer, while a retry would copy it.
+func TestRetry_RequestWithTrailerIsNotRetried(t *testing.T) {
+	client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusTooManyRequests, "busy")
+	})
+	req, err := client.NewRequest(context.Background(), http.MethodPost, retryTestPath, strings.NewReader("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Trailer = http.Header{"X-Checksum": nil}
+	req.ContentLength = -1
+	if _, err := client.Do(req, nil); err == nil {
+		t.Error("expected the 429")
+	}
+	if hits.Load() != 1 {
+		t.Errorf("sent %d times", hits.Load())
+	}
+}
+
+func TestRetry_ContextWithoutRequestReplaysTheBody(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		bodies = append(bodies, string(data))
+		mu.Unlock()
+		w.Header().Set("Connection", "close") // on a reused connection net/http replays the body itself
+		writeAPIError(w, http.StatusTooManyRequests, "busy")
+	})
+	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			return next(&RequestContext{Method: ctx.Method, Path: ctx.Path, Headers: ctx.Headers, Client: ctx.Client})
+		}
+	})
+	client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(1, time.Millisecond, nil))
+	_, err := doRetryRequest(t, client, context.Background(), http.MethodPost, []byte("hello"), nil)
+	if apiErr, ok := err.(*APIError); !ok || apiErr.StatusCode != http.StatusTooManyRequests { //nolint:errorlint // raw error expected
+		t.Errorf("expected the 429, got %v", err)
+	}
+	if !slices.Equal(bodies, []string{"hello", "hello"}) {
+		t.Errorf("bodies = %q", bodies)
 	}
 }
 
@@ -1242,6 +1346,21 @@ func TestRetry_ReadIsNotRepeatedForAMiddlewaresOwnError(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Errorf("a read that succeeded was sent %d times", hits.Load())
+	}
+}
+
+// A middleware that replaces the error of a failed attempt has decided the
+// outcome, also when the attempt itself could be repeated.
+func TestRetry_ReplacedErrorOfAFailedAttemptIsNotRetried(t *testing.T) {
+	for method, status := range map[string]int{http.MethodGet: http.StatusServiceUnavailable, http.MethodPost: http.StatusTooManyRequests} {
+		client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		client.AddRequestMiddleware(failAfterNext(errors.New("audit timeout")))
+		if _, err := doRetryRequest(t, client, context.Background(), method, nil, nil); err == nil {
+			t.Errorf("%s: expected an error", method)
+		}
+		if hits.Load() != 1 {
+			t.Errorf("%s: sent %d times", method, hits.Load())
+		}
 	}
 }
 
@@ -1387,6 +1506,21 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 	})
 
 	t.Run("a token error behind an outer logger", func(t *testing.T) {
+		for name, tokenErr := range map[string]error{
+			"an API error":  &APIError{StatusCode: http.StatusBadRequest, Message: secret},
+			"only its text": errors.New("refresh failed: API error 401: " + secret),
+		} {
+			logger := &syncLogger{}
+			ctx := &RequestContext{Method: http.MethodGet, Path: retryTestPath, state: &doState{}}
+			err := LoggingMiddleware(logger)(func(ctx *RequestContext) error { return tokenFailure(ctx, tokenErr) })(ctx)
+			if !errors.Is(err, tokenErr) {
+				t.Errorf("%s: expected the full error for the caller, got %v", name, err)
+			}
+			if logs := logger.text(); strings.Contains(logs, secret) || !strings.Contains(logs, "details omitted") {
+				t.Errorf("%s: secret leaked into logs:\n%s", name, logs)
+			}
+		}
+
 		logger := &syncLogger{}
 		client, _ := newRetryClientAt(t, "/oauth2/token", 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)

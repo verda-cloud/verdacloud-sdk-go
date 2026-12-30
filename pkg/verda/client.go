@@ -257,7 +257,7 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	}
 
 	terminal := c.attemptHandler(st, req, req.Header.Clone(), reqCtx.Headers)
-	chainErr := c.buildRequestChain(st, requestMiddleware, terminal)(reqCtx)
+	chainErr := c.buildRequestChain(st, req, requestMiddleware, terminal)(reqCtx)
 
 	if st.attempts == 0 {
 		if chainErr != nil {
@@ -546,8 +546,9 @@ func (c *Client) attemptClient() (*http.Client, *redirectTracker) {
 }
 
 // buildRequestChain wraps terminal in the middleware. Every middleware gets a
-// context that carries st, also when an outer one passed on a context of its own.
-func (c *Client) buildRequestChain(st *doState, requestMiddleware []RequestMiddleware, terminal RequestHandler) RequestHandler {
+// context that carries st and a request, also when an outer one passed on a
+// context of its own.
+func (c *Client) buildRequestChain(st *doState, orig *http.Request, requestMiddleware []RequestMiddleware, terminal RequestHandler) RequestHandler {
 	handler := terminal
 
 	// Reverse order so last middleware wraps first
@@ -555,6 +556,9 @@ func (c *Client) buildRequestChain(st *doState, requestMiddleware []RequestMiddl
 		wrapped := requestMiddleware[i](handler)
 		handler = func(ctx *RequestContext) error {
 			ctx.state = st
+			if ctx.Request == nil {
+				ctx.Request = orig // the one the terminal handler would send
+			}
 			return wrapped(ctx)
 		}
 	}

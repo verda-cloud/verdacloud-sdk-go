@@ -679,7 +679,7 @@ Other behavior to know:
 
 - A wait never exceeds 30 seconds. A `Retry-After` header (seconds or an HTTP date) on a 429 or 503 raises the wait up to that ceiling, so the cap can be shorter than what the server asked for.
 - Retrying stops when the request's context is done. The total time of a call can reach `(retries+1) × HTTPClient.Timeout` plus the waits, so set a context deadline if you need a bound.
-- A request with a body is retried only if the body can be sent again (`http.Request.GetBody` is set; `NewRequest` does this for `bytes.Reader`, `strings.Reader` and similar).
+- A request with a body is retried only if the body can be sent again (`http.Request.GetBody` is set; `NewRequest` does this for `bytes.Reader`, `strings.Reader` and similar) and it has no trailers.
 - Every attempt starts from the request and headers as the retry middleware received them, and middleware added after it runs again for each attempt. A middleware added before it that transforms the body must also update `GetBody` and `ContentLength`, or a retry sends the original bytes.
 - GET retries include permanent transport failures such as an untrusted TLS certificate, so a misconfigured base URL fails only after the retries are used up. A redirect that the redirect policy refuses (10 hops, or an error from your `CheckRedirect`) is not retried.
 - Retrying a write after a dial failure assumes a transport that fires `httptrace` callbacks and does not retry writes itself, as `net/http.Transport` does. With another transport, set `Response.Request` and avoid retrying writes inside it, or do not rely on write retries.
