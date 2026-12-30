@@ -231,7 +231,11 @@ func (c *Client) NewRequest(ctx context.Context, method, path string, body io.Re
 //
 // The request middleware chain wraps the real HTTP round trip: the chain's
 // terminal handler sends the request, so a middleware that calls next sees the
-// response (as an error for non-2xx statuses) and may call next again to retry.
+// response (as an error for non-2xx statuses, which errors.As matches to an
+// *APIError) and may call next again to retry.
+//
+// When a middleware fails on its own after the server answered, Do returns the
+// response together with that error, because a write may have taken effect.
 func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	// Snapshot middleware to avoid race conditions
 	requestMiddleware, responseMiddleware := c.Middleware.Snapshot()
@@ -268,12 +272,23 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	}
 
 	var aborted *retryAbortError
-	if errors.As(chainErr, &aborted) {
-		// The retry middleware gave up (cancellation, body rewind failure): its error is the result
+	if errors.As(chainErr, &aborted) && st.isPlainOutcome(chainErr) {
+		// This call's retry middleware gave up (cancellation, body rewind failure): its error is the result
 		return nil, chainErr
 	}
 	if !st.isPlainOutcome(chainErr) {
-		return nil, fmt.Errorf("request middleware failed: %w", chainErr)
+		if st.resp == nil {
+			return nil, fmt.Errorf("request middleware failed: %w", chainErr)
+		}
+		// The server answered before the middleware failed, so a write may have
+		// taken effect: report the answer together with the error.
+		err := fmt.Errorf("request middleware failed after the server answered %d: %w", st.resp.StatusCode, chainErr)
+		if st.lastErr == nil {
+			if decodeErr := decodeResult(st.body, result); decodeErr != nil {
+				err = errors.Join(err, decodeErr)
+			}
+		}
+		return &Response{Response: st.resp}, err
 	}
 
 	// The last attempt got no response: there is nothing to parse
@@ -289,13 +304,8 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	var parseErr error
 	if st.apiErr != nil {
 		parseErr = st.apiErr
-	} else if result != nil {
-		trimmed := bytes.TrimSpace(st.body)
-		if len(trimmed) > 0 {
-			if err := json.Unmarshal(trimmed, result); err != nil {
-				parseErr = fmt.Errorf("failed to unmarshal response: %w", err)
-			}
-		}
+	} else {
+		parseErr = decodeResult(st.body, result)
 	}
 
 	respCtx := &ResponseContext{
@@ -316,6 +326,19 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	}
 
 	return wrappedResp, nil
+}
+
+// decodeResult decodes a successful response body into result. An empty body or
+// a nil result is not an error.
+func decodeResult(body []byte, result any) error {
+	trimmed := bytes.TrimSpace(body)
+	if result == nil || len(trimmed) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, result); err != nil {
+		return fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	return nil
 }
 
 // doState holds the outcome of the latest attempt of one Do call.

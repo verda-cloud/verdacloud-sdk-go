@@ -207,6 +207,61 @@ func TestDo_MiddlewareFailureBeforeSend(t *testing.T) {
 	}
 }
 
+// failAfterNext is a middleware that lets the request through and then fails on its own.
+func failAfterNext(err error) RequestMiddleware {
+	return func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			_ = next(ctx) //nolint:errcheck // the middleware replaces the outcome on purpose
+			return err
+		}
+	}
+}
+
+func TestDo_MiddlewareFailureAfterSendKeepsTheResponse(t *testing.T) {
+	boom := errors.New("audit failed")
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		err        error
+		wantName   string
+		wantErrors []string
+	}{
+		{"created", http.StatusCreated, `{"name":"new"}`, boom, "new", []string{"after the server answered 201", "audit failed"}},
+		{"created with malformed JSON", http.StatusCreated, `{"name":`, boom, "", []string{"after the server answered 201", "audit failed", "failed to unmarshal response"}},
+		{"API error replaced by the middleware", http.StatusConflict, `{"message":"exists"}`, boom, "", []string{"after the server answered 409", "audit failed"}},
+		{"another client's canceled retry", http.StatusCreated, `{"name":"new"}`, &retryAbortError{err: boom}, "new", []string{"after the server answered 201", "audit failed"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = fmt.Fprint(w, tt.body)
+			})
+			client.AddRequestMiddleware(failAfterNext(tt.err))
+			var out struct{ Name string }
+			resp, err := doRetryRequest(t, client, context.Background(), http.MethodPost, []byte(`{}`), &out)
+			if resp == nil || resp.StatusCode != tt.status {
+				t.Fatalf("expected the %d response alongside the error, got %v (err %v)", tt.status, resp, err)
+			}
+			if !errors.Is(err, boom) {
+				t.Errorf("expected the middleware error to be wrapped, got %v", err)
+			}
+			for _, want := range tt.wantErrors {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("expected %q in the error, got %v", want, err)
+				}
+			}
+			if out.Name != tt.wantName {
+				t.Errorf("result name = %q, want %q", out.Name, tt.wantName)
+			}
+			if hits.Load() != 1 {
+				t.Errorf("expected 1 request, got %d", hits.Load())
+			}
+		})
+	}
+}
+
 // failingRT fails requests to retryTestPath and passes everything else (OAuth) through.
 func failingRT(fail func(*http.Request) (*http.Response, error)) http.RoundTripper {
 	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
