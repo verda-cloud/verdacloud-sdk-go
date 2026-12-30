@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -816,6 +817,79 @@ func TestDo_HeaderOfTheCallersRequestDeletedByMiddlewareIsNotSent(t *testing.T) 
 	}
 	if got.Get("X-Caller") != "" || got.Get("X-Kept") != "kept" {
 		t.Errorf("unexpected headers: %v", got)
+	}
+}
+
+func TestDo_HeaderNamesAndReplacedHeaderMaps(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(ctx *RequestContext)
+		want   map[string][]string // values on the wire, by canonical name
+	}{
+		{"a non-canonical name replaces the canonical one", func(ctx *RequestContext) {
+			ctx.Headers["content-type"] = []string{"application/merge-patch+json"}
+		}, map[string][]string{"Content-Type": {"application/merge-patch+json"}}},
+		{"several spellings give one fixed value", func(ctx *RequestContext) {
+			ctx.Headers["x-spelling"] = []string{"lower"}
+			ctx.Headers["X-SPELLING"] = []string{"upper"}
+			ctx.Headers["X-Spelling"] = []string{"canonical"}
+		}, map[string][]string{"X-Spelling": {"lower"}}},
+		{"a non-canonical name set directly on the request", func(ctx *RequestContext) {
+			ctx.Request.Header["x-direct"] = []string{"request"}
+			ctx.Headers.Set("X-Direct", "context")
+		}, map[string][]string{"X-Direct": {"context"}}},
+		{"a replaced map only adds", func(ctx *RequestContext) {
+			ctx.Headers = http.Header{"X-Trace": {"id"}}
+		}, map[string][]string{"X-Trace": {"id"}, "Content-Type": {"application/json"}, "X-Caller": {"caller"}}},
+		{"a nil map changes nothing", func(ctx *RequestContext) {
+			ctx.Headers = nil
+		}, map[string][]string{"Content-Type": {"application/json"}, "X-Caller": {"caller"}}},
+		{"multiple values are kept", func(ctx *RequestContext) {
+			ctx.Headers["x-many"] = []string{"a", "b"}
+		}, map[string][]string{"X-Many": {"a", "b"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []http.Header
+			client, _ := newRetryClient(t, 2, func(hit int, w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				seen = append(seen, r.Header.Clone())
+				mu.Unlock()
+				if hit == 1 {
+					writeAPIError(w, http.StatusTooManyRequests, "busy")
+					return
+				}
+				_, _ = fmt.Fprint(w, `{}`)
+			})
+			client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+				return func(ctx *RequestContext) error {
+					tt.change(ctx)
+					return next(ctx)
+				}
+			})
+			req, err := client.NewRequest(context.Background(), http.MethodPost, retryTestPath, strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-Caller", "caller")
+			if _, err := client.Do(req, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(seen) != 2 {
+				t.Fatalf("expected 2 attempts, got %d", len(seen))
+			}
+			for name, want := range tt.want {
+				for i, h := range seen {
+					if !slices.Equal(h[name], want) {
+						t.Errorf("attempt %d sent %s = %q, want %q", i+1, name, h[name], want)
+					}
+				}
+				if got := req.Header[name]; !slices.Equal(got, want) {
+					t.Errorf("caller's request has %s = %q, want %q", name, got, want)
+				}
+			}
+		})
 	}
 }
 

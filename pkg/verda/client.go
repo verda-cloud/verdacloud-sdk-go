@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -252,7 +255,7 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 
 	// State of the attempts is local to this call, so concurrent calls never share it
 	st := &doState{}
-	terminal := c.attemptHandler(st, req, req.Header.Clone())
+	terminal := c.attemptHandler(st, req, req.Header.Clone(), reqCtx.Headers)
 	chainErr := c.buildRequestChain(requestMiddleware, terminal)(reqCtx)
 
 	if st.attempts == 0 {
@@ -267,9 +270,7 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	if req.Header == nil {
 		req.Header = make(http.Header)
 	}
-	for name, values := range reqCtx.Headers {
-		req.Header[name] = append([]string(nil), values...)
-	}
+	setHeaders(req.Header, reqCtx.Headers)
 
 	var aborted *retryAbortError
 	if errors.As(chainErr, &aborted) && st.isPlainOutcome(chainErr) {
@@ -362,8 +363,10 @@ func (st *doState) isPlainOutcome(chainErr error) bool {
 
 // attemptHandler returns the terminal handler of the request chain: one real HTTP round trip.
 // initialHeader is the request's header as the caller gave it: a name that was
-// there and is gone from reqCtx.Headers was deleted by a middleware.
-func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader http.Header) RequestHandler {
+// there and is gone from reqCtx.Headers was deleted by a middleware. That holds
+// only while reqCtx.Headers is still chainHeader, the map Do created: a map a
+// middleware put in its place may simply not know the caller's headers.
+func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, chainHeader http.Header) RequestHandler {
 	return func(reqCtx *RequestContext) error {
 		st.attempts++
 		st.resp, st.body, st.apiErr, st.lastErr, st.readErr = nil, nil, nil, nil, nil
@@ -379,7 +382,11 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader h
 			WroteRequest: func(httptrace.WroteRequestInfo) { writes.Add(1) },
 		}
 		attemptReq := r.Clone(httptrace.WithClientTrace(r.Context(), trace))
-		attemptReq.Header = attemptHeader(r.Header, initialHeader, reqCtx.Headers)
+		deletable := initialHeader
+		if !sameHeaderMap(reqCtx.Headers, chainHeader) {
+			deletable = nil
+		}
+		attemptReq.Header = attemptHeader(r.Header, deletable, reqCtx.Headers)
 
 		hc, track := c.attemptClient()
 		var origURL string
@@ -429,22 +436,39 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader h
 }
 
 // attemptHeader builds the header of one attempt. A header a middleware set
-// directly on the request is kept, a header it deleted from reqCtx.Headers is
-// dropped, and every header in reqCtx.Headers wins, as it did before attempts existed.
-func attemptHeader(onRequest, initial, fromContext http.Header) http.Header {
-	header := onRequest.Clone()
-	if header == nil {
-		header = make(http.Header)
-	}
-	for name := range initial {
+// directly on the request is kept, a header in deletable that is gone from
+// fromContext is dropped, and every header in fromContext wins, as it did
+// before attempts existed.
+func attemptHeader(onRequest, deletable, fromContext http.Header) http.Header {
+	header := make(http.Header, len(onRequest)+len(fromContext))
+	setHeaders(header, onRequest)
+	for name := range deletable {
 		if _, kept := fromContext[name]; !kept {
 			header.Del(name)
 		}
 	}
-	for name, values := range fromContext {
-		header[name] = append([]string(nil), values...)
-	}
+	setHeaders(header, fromContext)
 	return header
+}
+
+// setHeaders copies src into dst under canonical names, replacing what dst has.
+// When src spells one name in several ways, the canonical spelling is applied
+// first and the others follow in sorted order, so the result does not depend on
+// map order and a value written past Header.Set wins.
+func setHeaders(dst, src http.Header) {
+	for _, nonCanonical := range []bool{false, true} {
+		for _, name := range slices.Sorted(maps.Keys(src)) {
+			canonical := http.CanonicalHeaderKey(name)
+			if (name != canonical) == nonCanonical {
+				dst[canonical] = append([]string(nil), src[name]...)
+			}
+		}
+	}
+}
+
+// sameHeaderMap reports whether a and b are the same map, not just equal ones.
+func sameHeaderMap(a, b http.Header) bool {
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
 }
 
 // defaultMaxRedirects is the redirect limit of net/http's default policy.
