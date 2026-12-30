@@ -44,9 +44,12 @@ func cryptoRandFloat64() float64 {
 // maxRetryDelay is the hard ceiling of a single wait between attempts.
 const maxRetryDelay = 30 * time.Second
 
+// jitterPercent spreads each backoff by ±50%, so clients that failed together do not retry together.
+const jitterPercent = 0.5
+
 // ExponentialBackoffRetryMiddleware retries failed requests with exponential
-// backoff (initialDelay * 2^n, ±50% jitter). The wait before an attempt never
-// exceeds 30 seconds, and a Retry-After header on a 429 or 503 raises the wait
+// backoff (initialDelay * 2^n up to 20 seconds, ±50% jitter). The wait before an
+// attempt never exceeds 30 seconds, and a Retry-After header on a 429 or 503 raises the wait
 // up to that ceiling: the cap can shorten what the server asked for.
 //
 // Which requests are retried depends on the method actually sent:
@@ -79,8 +82,6 @@ const maxRetryDelay = 30 * time.Second
 // as the OAuth token calls. Combine it with a retrying transport and each
 // failure is retried by both.
 func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duration, logger Logger) RequestMiddleware {
-	const jitterPercent = 0.5 // ±50% jitter to avoid thundering herd
-
 	maxRetries = max(maxRetries, 0)
 	if logger == nil {
 		logger = &NoOpLogger{}
@@ -146,11 +147,13 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 }
 
 // retryDelay is the wait before retry number attempt (1 for the first retry):
-// initialDelay * 2^(attempt-1) with the given jitter (a fraction, ±0.5 at most),
-// raised to what the server asked for, and never above maxRetryDelay.
+// initialDelay * 2^(attempt-1) with the given jitter (a fraction, ±jitterPercent
+// at most), raised to what the server asked for, and never above maxRetryDelay.
+// The backoff is capped so that the largest jitter just reaches maxRetryDelay:
+// capping after the jitter would make half of the capped waits identical.
 func retryDelay(initialDelay time.Duration, attempt int, jitter float64, retryAfter time.Duration) time.Duration {
 	backoff := float64(initialDelay) * math.Pow(2, float64(attempt-1))
-	backoff = math.Min(backoff, float64(maxRetryDelay))
+	backoff = math.Min(backoff, float64(maxRetryDelay)/(1+jitterPercent))
 	return min(max(time.Duration(backoff*(1+jitter)), retryAfter), maxRetryDelay)
 }
 

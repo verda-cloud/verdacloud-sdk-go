@@ -940,12 +940,13 @@ func TestRetryDelay(t *testing.T) {
 		{"doubles each retry", 10 * time.Millisecond, 3, 0, 0, 40 * time.Millisecond},
 		{"minus 50% jitter", 10 * time.Millisecond, 1, -0.5, 0, 5 * time.Millisecond},
 		{"plus 50% jitter", 10 * time.Millisecond, 1, 0.5, 0, 15 * time.Millisecond},
-		{"backoff is capped at 30s", time.Second, 20, 0, 0, maxRetryDelay},
-		{"the capped backoff keeps its jitter", time.Second, 20, -0.5, 0, maxRetryDelay / 2},
-		{"jitter cannot lift a capped wait above 30s", time.Second, 20, 0.5, 0, maxRetryDelay},
-		{"jitter on a wait just under the cap is also capped", 25 * time.Second, 1, 0.5, 0, maxRetryDelay},
+		{"backoff is capped at 20s before jitter", time.Second, 20, 0, 0, 20 * time.Second},
+		{"the capped backoff keeps its minus jitter", time.Second, 20, -0.5, 0, 10 * time.Second},
+		{"the capped backoff keeps its plus jitter", time.Second, 20, 0.25, 0, 25 * time.Second},
+		{"jitter lifts a capped wait to 30s at most", time.Second, 20, 0.5, 0, maxRetryDelay},
+		{"a long initial delay is capped the same way", 25 * time.Second, 1, 0.5, 0, maxRetryDelay},
 		{"Retry-After above the backoff wins", time.Second, 1, 0, 20 * time.Second, 20 * time.Second},
-		{"backoff above Retry-After wins", 25 * time.Second, 1, 0, 20 * time.Second, 25 * time.Second},
+		{"backoff above Retry-After wins", 15 * time.Second, 1, 0, 10 * time.Second, 15 * time.Second},
 		{"Retry-After is capped at 30s", time.Second, 1, 0, time.Hour, maxRetryDelay},
 	}
 	for _, tt := range tests {
