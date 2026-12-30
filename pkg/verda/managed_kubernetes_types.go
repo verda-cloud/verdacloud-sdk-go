@@ -15,10 +15,12 @@
 package verda
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -110,6 +112,104 @@ func (r UpdateManagedKubernetesClusterRequest) Validate() error {
 	return validation.ValidateStruct(&r,
 		validation.Field(&r.KubernetesVersion, validation.Required),
 	)
+}
+
+// ManagedKubernetesVersion is a registered Kubernetes version.
+type ManagedKubernetesVersion struct {
+	// Version is the exact Kubernetes version, e.g. "1.37.4". The API sends
+	// it as the key of the versions map; ListVersions fills it in.
+	Version string `json:"version"`
+	// IsDefault marks the default version for new clusters.
+	IsDefault bool `json:"isDefault"`
+	// IsDeprecated versions are rejected by create and upgrade.
+	IsDeprecated bool `json:"isDeprecated"`
+	// Locations are the sorted location codes where the version is registered.
+	Locations []string `json:"locations"`
+}
+
+// managedKubernetesVersionsResponse is the body of GET /mk8s/versions: a map
+// keyed by version.
+type managedKubernetesVersionsResponse struct {
+	Versions map[string]ManagedKubernetesVersion `json:"versions"`
+}
+
+// ListManagedKubernetesVersionsOptions filters the versions returned by
+// ManagedKubernetesService.ListVersions. Every field is optional; filters
+// combine with AND.
+type ListManagedKubernetesVersionsOptions struct {
+	// Location limits results to versions registered in this location.
+	Location string
+	// Version limits results to this exact version. An unregistered version
+	// returns no results.
+	Version string
+	// Default, when set, limits results to the default version (true) or to
+	// the other versions (false).
+	Default *bool
+	// IncludeDeprecated also returns deprecated versions, which create and
+	// upgrade reject. By default only active versions are returned, so the
+	// zero value sends active=true: an exception to the rule that a zero
+	// field sends no filter (see AGENTS.md, "Filtered listing").
+	IncludeDeprecated bool
+}
+
+func (opts ListManagedKubernetesVersionsOptions) Validate() error {
+	return nil
+}
+
+// CompareKubernetesVersions compares two Kubernetes versions such as
+// "1.37.4" numerically, component by component, and returns -1, 0 or +1.
+// A leading "v" and build metadata ("+…") are ignored. A version with a
+// pre-release suffix ("1.37.0-rc.1") sorts before the same version without
+// one; two suffixes compare component by component. Components that are not
+// numbers compare as strings, after numeric ones; a version that is a prefix
+// of the other sorts first.
+func CompareKubernetesVersions(a, b string) int {
+	aCore, aPre, aHasPre := splitKubernetesVersion(a)
+	bCore, bPre, bHasPre := splitKubernetesVersion(b)
+	if c := compareVersionComponents(aCore, bCore); c != 0 {
+		return c
+	}
+	switch {
+	case aHasPre && bHasPre:
+		return compareVersionComponents(aPre, bPre)
+	case aHasPre:
+		return -1
+	case bHasPre:
+		return 1
+	}
+	return 0
+}
+
+// splitKubernetesVersion splits a version into its release part and its
+// pre-release suffix, without the leading "v" and the build metadata.
+func splitKubernetesVersion(v string) (core, pre string, hasPre bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	v, _, _ = strings.Cut(v, "+")
+	return strings.Cut(v, "-")
+}
+
+func compareVersionComponents(a, b string) int {
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := range min(len(as), len(bs)) {
+		an, aErr := strconv.ParseUint(as[i], 10, 64)
+		bn, bErr := strconv.ParseUint(bs[i], 10, 64)
+		var c int
+		switch {
+		case aErr == nil && bErr == nil:
+			c = cmp.Compare(an, bn)
+		case aErr == nil:
+			c = -1
+		case bErr == nil:
+			c = 1
+		default:
+			c = strings.Compare(as[i], bs[i])
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(as), len(bs))
 }
 
 // ManagedKubernetesEnabledLocations lists the sorted location codes the project may
