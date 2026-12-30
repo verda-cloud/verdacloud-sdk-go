@@ -37,14 +37,15 @@ import (
 	"github.com/verda-cloud/verdacloud-sdk-go/pkg/verda"
 )
 
-// Inputs of the managed Kubernetes lifecycle test.
+// Inputs of the managed Kubernetes lifecycle test. The Kubernetes versions
+// are picked from ListVersions at run time (see selectMk8sVersions), so that
+// the test does not pin versions that become deprecated.
 const (
-	mk8sKubernetesVersion = "1.36.4"
-	mk8sUpgradeVersion    = "1.37.0"
-	mk8sPodCIDR           = "10.244.0.0/16"
-	mk8sServiceCIDR       = "10.96.0.0/12"
-	mk8sKubeconfigCN      = "sdk-e2e"
-	mk8sKubeconfigGroup   = "sdk-e2e-viewers"
+	mk8sPodCIDR         = "10.244.0.0/16"
+	mk8sServiceCIDR     = "10.96.0.0/12"
+	mk8sKubeconfigCN    = "sdk-e2e"
+	mk8sKubeconfigGroup = "sdk-e2e-viewers"
+	mk8sLabelKey        = "sdk-e2e-run"
 )
 
 // mk8sOptInEnv must be "1" for the tests that create or delete billable
@@ -84,6 +85,9 @@ const (
 	mk8sCleanupCluster     = 3 * time.Minute
 	mk8sCleanupWorkers     = 2 * time.Minute
 	mk8sCleanupStepMinimum = 30 * time.Second
+	// mk8sCleanupFindCluster is how long the cluster cleanup looks for a
+	// cluster whose create returned no ID; it is part of mk8sCleanupCluster.
+	mk8sCleanupFindCluster = 30 * time.Second
 
 	// mk8sCallTimeout bounds every API call; the default HTTP client has no
 	// timeout, and a hung request must not use up the cleanup reserve.
@@ -132,28 +136,32 @@ func TestManagedKubernetesReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	t.Logf("project has %d managed Kubernetes clusters", len(clusters))
+	legacy := 0
+	for _, c := range clusters {
+		if c.IsLegacy() {
+			legacy++
+		}
+	}
+	t.Logf("project has %d managed Kubernetes clusters, %d of them created through the v1 API", len(clusters), legacy)
 
 	checkListVersions(ctx, t, client)
 
-	if len(enabled.Locations) == 0 {
-		t.Skip("no location is enabled for managed Kubernetes; skipping the not-found checks")
-	}
-	location := enabled.Locations[0]
+	// A name that is not a cluster ID is looked up as a v1 cluster name, so
+	// a missing one is 404, not 400.
 	missing := "sdk-e2e-" + randomHex()
 
 	_, err = call(ctx, func(c context.Context) (*verda.ManagedKubernetesCluster, error) {
-		return client.ManagedKubernetes.Get(c, location, missing)
+		return client.ManagedKubernetes.Get(c, missing)
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonClusterNotFound)
 
 	_, err = call(ctx, func(c context.Context) ([]verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.ListNodePools(c, location, missing)
+		return client.ManagedKubernetes.ListNodePools(c, missing)
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonClusterNotFound)
 
 	_, err = call(ctx, func(c context.Context) (*verda.ManagedKubernetesKubeconfig, error) {
-		return client.ManagedKubernetes.GetKubeconfig(c, location, missing, missingKubeconfigID(missing))
+		return client.ManagedKubernetes.GetKubeconfig(c, missing, missingKubeconfigID())
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonClusterNotFound)
 }
@@ -202,6 +210,36 @@ func checkListVersions(ctx context.Context, t *testing.T, client *verda.Client) 
 	t.Logf("%d active and %d deprecated Kubernetes versions", len(active), len(all)-len(active))
 }
 
+// selectMk8sVersions picks the Kubernetes versions of the lifecycle test
+// from the active versions in location: the newest to upgrade to, and the
+// next one down to create the cluster with. Kubernetes upgrades cannot skip
+// a minor version, so that one must be at most one minor below the newest.
+// Without such a version the cluster is created on the newest, upgrade is
+// empty and the upgrade steps are skipped. It reports false when the
+// location has no active version.
+func selectMk8sVersions(ctx context.Context, t *testing.T, client *verda.Client, location string) (initial, upgrade string, ok bool) {
+	t.Helper()
+
+	versions, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesVersion, error) {
+		return client.ManagedKubernetes.ListVersions(c, &verda.ListManagedKubernetesVersionsOptions{Location: location})
+	})
+	if err != nil {
+		t.Fatalf("ListVersions(%s): %v", location, err)
+	}
+	if len(versions) == 0 {
+		return "", "", false
+	}
+	names := make([]string, len(versions))
+	for i, v := range versions {
+		names[i] = v.Version
+	}
+	initial, upgrade = pickMk8sUpgradePath(names)
+	if upgrade == "" {
+		t.Logf("no active version within one minor below %s in %s (active: %v); the upgrade steps will be skipped", initial, location, names)
+	}
+	return initial, upgrade, true
+}
+
 // TestManagedKubernetesLifecycle creates a cluster with one node pool and a
 // kubeconfig, upgrades and scales them, and deletes everything. It creates
 // billable resources and runs only with VERDA_E2E_MK8S=1; run it with
@@ -240,9 +278,9 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	poolName := "pool-" + suffix
 	step := func(name string) { t.Logf("=== step: %s", name) }
 
-	step("select location and instance type")
-	location, instanceType := selectMk8sLocation(bodyCtx, t, client)
-	t.Logf("location %s, instance type %s", location, instanceType)
+	step("select location, instance type and versions")
+	location, instanceType, version, upgradeVersion := selectMk8sLocation(bodyCtx, t, client)
+	t.Logf("location %s, instance type %s, version %s, upgrade to %q", location, instanceType, version, upgradeVersion)
 
 	step("create SSH key, network and subnet")
 	sshKeyID := createEphemeralSSHKey(bodyCtx, t, client, budget, "sdk-e2e-"+suffix)
@@ -250,18 +288,38 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	registerWorkerCheck(t, client, budget, subnet.ID)
 
 	// Cluster: register the cleanup before the POST, so that an ambiguous
-	// create failure is cleaned up too.
+	// create failure is cleaned up too. Without an ID from the create
+	// response, the cleanup finds the cluster by its display name. A create
+	// that failed on the client may still complete on the server a moment
+	// later, so the lookup is retried for mk8sCleanupFindCluster.
 	step("create cluster")
+	var clusterID string
 	t.Cleanup(func() {
 		ctx, cancel := budget.context(mk8sCleanupCluster, 2)
 		defer cancel()
-		if err := deleteClusterAndWait(ctx, t, client, location, clusterName, true); err != nil {
-			t.Errorf("cleanup: cluster %s/%s: %v", location, clusterName, err)
+		id := clusterID
+		if id == "" {
+			_, err := pollUntil(ctx, mk8sCleanupFindCluster, mk8sPollInterval, func() (bool, error) {
+				var err error
+				id, err = findClusterID(ctx, client, clusterName)
+				return id != "", err
+			})
+			if err != nil {
+				t.Errorf("cleanup: find cluster %s: %v", clusterName, err)
+				return
+			}
+			if id == "" {
+				t.Logf("cleanup: no cluster named %s after %s; if the create completes later, the sweep removes it", clusterName, mk8sCleanupFindCluster)
+				return
+			}
+		}
+		if err := deleteClusterAndWait(ctx, t, client, id, true); err != nil {
+			t.Errorf("cleanup: cluster %s (%s): %v", id, clusterName, err)
 		}
 	})
 	createReq := verda.CreateManagedKubernetesClusterRequest{
 		Name:              clusterName,
-		KubernetesVersion: mk8sKubernetesVersion,
+		KubernetesVersion: version,
 		PodCIDR:           mk8sPodCIDR,
 		ServiceCIDR:       mk8sServiceCIDR,
 		Location:          location,
@@ -274,46 +332,54 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create cluster %s: %v", clusterName, err)
 	}
-	assertClusterSpec(t, "create response", created, createReq, mk8sKubernetesVersion)
+	clusterID = created.ID
+	t.Logf("created cluster %s (%s)", clusterID, clusterName)
+	if created.IsLegacy() {
+		t.Fatalf("create response ID %q is not a cluster ID", created.ID)
+	}
+	assertClusterSpec(t, "create response", created, createReq, version)
 	if created.Phase != verda.ManagedKubernetesClusterPhaseProvisioning && created.Phase != verda.ManagedKubernetesClusterPhaseRunning {
 		t.Errorf("create response phase = %q, want provisioning or running", created.Phase)
 	}
 
 	step("get and list cluster")
 	got, err := call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesCluster, error) {
-		return client.ManagedKubernetes.Get(c, location, clusterName)
+		return client.ManagedKubernetes.Get(c, clusterID)
 	})
 	if err != nil {
 		t.Fatalf("Get cluster: %v", err)
 	}
-	assertClusterSpec(t, "get", got, createReq, mk8sKubernetesVersion)
+	if got.ID != clusterID {
+		t.Errorf("get: cluster ID = %q, want %q", got.ID, clusterID)
+	}
+	assertClusterSpec(t, "get", got, createReq, version)
 	clusters, err := call(bodyCtx, client.ManagedKubernetes.List)
 	if err != nil {
 		t.Fatalf("List clusters: %v", err)
 	}
 	if !slices.ContainsFunc(clusters, func(c verda.ManagedKubernetesCluster) bool {
-		return c.Name == clusterName && c.Location == location
+		return c.ID == clusterID && c.DisplayName == clusterName
 	}) {
-		t.Errorf("List does not contain cluster %s/%s", location, clusterName)
+		t.Errorf("List does not contain cluster %s (%s)", clusterID, clusterName)
 	}
 
 	step("wait for cluster running")
-	running := waitForCluster(bodyCtx, t, client, location, clusterName, mk8sWaitClusterRunning, func(c *verda.ManagedKubernetesCluster) bool {
+	running := waitForCluster(bodyCtx, t, client, clusterID, mk8sWaitClusterRunning, func(c *verda.ManagedKubernetesCluster) bool {
 		return c.Phase == verda.ManagedKubernetesClusterPhaseRunning && c.ExternalEndpoint != ""
 	})
 
 	step("missing children of an existing cluster")
 	_, err = call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.GetNodePool(c, location, clusterName, "missing-"+randomHex())
+		return client.ManagedKubernetes.GetNodePool(c, clusterID, "mkp_"+randomHex())
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonNodePoolNotFound)
 	_, err = call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesKubeconfig, error) {
-		return client.ManagedKubernetes.GetKubeconfig(c, location, clusterName, missingKubeconfigID(clusterName))
+		return client.ManagedKubernetes.GetKubeconfig(c, clusterID, missingKubeconfigID())
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonKubeconfigNotFound)
 
 	step("reject unknown version")
-	_, err = updateClusterVersion(bodyCtx, client, location, clusterName, "0.0.1")
+	_, err = updateClusterVersion(bodyCtx, client, clusterID, "0.0.1")
 	requireAPIError(t, err, http.StatusBadRequest, mk8sCodeInvalidRequest, mk8sReasonAdmissionRejected)
 
 	// The upgrade step checks that the API accepts and persists the new
@@ -321,29 +387,56 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	// phase can lag the spec, so this does not prove that the rollout
 	// finished. It runs before any workers exist; worker upgrades are out of
 	// scope.
-	step("upgrade cluster")
-	upgraded, err := updateClusterVersion(bodyCtx, client, location, clusterName, mk8sUpgradeVersion)
-	if err != nil {
-		t.Fatalf("upgrade to %s: %v", mk8sUpgradeVersion, err)
+	if upgradeVersion == "" {
+		t.Logf("no upgrade path in %s; skipping the upgrade and downgrade steps", location)
+	} else {
+		step("upgrade cluster")
+		upgraded, err := updateClusterVersion(bodyCtx, client, clusterID, upgradeVersion)
+		if err != nil {
+			t.Fatalf("upgrade to %s: %v", upgradeVersion, err)
+		}
+		if upgraded.KubernetesVersion != upgradeVersion {
+			t.Fatalf("upgrade response kubernetes_version = %q, want %q", upgraded.KubernetesVersion, upgradeVersion)
+		}
+		running = waitForCluster(bodyCtx, t, client, clusterID, mk8sWaitUpgrade, func(c *verda.ManagedKubernetesCluster) bool {
+			return c.Phase == verda.ManagedKubernetesClusterPhaseRunning && c.KubernetesVersion == upgradeVersion && c.ExternalEndpoint != ""
+		})
+
+		step("reject downgrade")
+		_, err = updateClusterVersion(bodyCtx, client, clusterID, version)
+		requireAPIError(t, err, http.StatusBadRequest, mk8sCodeInvalidRequest, mk8sReasonAdmissionRejected)
 	}
-	if upgraded.KubernetesVersion != mk8sUpgradeVersion {
-		t.Fatalf("upgrade response kubernetes_version = %q, want %q", upgraded.KubernetesVersion, mk8sUpgradeVersion)
-	}
-	running = waitForCluster(bodyCtx, t, client, location, clusterName, mk8sWaitUpgrade, func(c *verda.ManagedKubernetesCluster) bool {
-		return c.Phase == verda.ManagedKubernetesClusterPhaseRunning && c.KubernetesVersion == mk8sUpgradeVersion && c.ExternalEndpoint != ""
+
+	step("update cluster labels")
+	labeled, err := call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesCluster, error) {
+		return client.ManagedKubernetes.Update(c, clusterID, verda.UpdateManagedKubernetesClusterRequest{Labels: map[string]string{mk8sLabelKey: suffix}})
 	})
+	if err != nil {
+		t.Fatalf("Update cluster labels: %v", err)
+	}
+	if labeled.Labels[mk8sLabelKey] != suffix {
+		t.Errorf("cluster labels after update = %v, want %s=%s", labeled.Labels, mk8sLabelKey, suffix)
+	}
 
-	step("reject downgrade")
-	_, err = updateClusterVersion(bodyCtx, client, location, clusterName, mk8sKubernetesVersion)
-	requireAPIError(t, err, http.StatusBadRequest, mk8sCodeInvalidRequest, mk8sReasonAdmissionRejected)
-
-	// Node pool: register the cleanup before the POST.
+	// Node pool: register the cleanup before the POST. Without an ID from
+	// the create response, the cleanup finds the pool by its display name.
 	step("create node pool")
+	var poolID string
 	t.Cleanup(func() {
 		ctx, cancel := budget.context(mk8sCleanupPool, 3)
 		defer cancel()
-		if err := deleteNodePoolAndWait(ctx, t, client, location, clusterName, poolName, true); err != nil {
-			t.Errorf("cleanup: node pool %s/%s/%s: %v", location, clusterName, poolName, err)
+		id := poolID
+		if id == "" {
+			var err error
+			if id, err = findNodePoolID(ctx, client, clusterID, poolName); err != nil || id == "" {
+				if err != nil {
+					t.Errorf("cleanup: find node pool %s: %v", poolName, err)
+				}
+				return
+			}
+		}
+		if err := deleteNodePoolAndWait(ctx, t, client, clusterID, id, true); err != nil {
+			t.Errorf("cleanup: node pool %s/%s (%s): %v", clusterID, id, poolName, err)
 		}
 	})
 	replicas := 1
@@ -354,15 +447,17 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 		SSHKeyIDs:    []string{sshKeyID},
 	}
 	pool, err := call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.CreateNodePool(c, location, clusterName, poolReq)
+		return client.ManagedKubernetes.CreateNodePool(c, clusterID, poolReq)
 	})
 	if err != nil {
 		t.Fatalf("CreateNodePool %s: %v", poolName, err)
 	}
+	poolID = pool.ID
+	t.Logf("created node pool %s (%s)", poolID, poolName)
 	assertNodePoolSpec(t, "create response", pool, poolReq, replicas)
 
 	step("wait for node pool active")
-	err = waitForNodePool(bodyCtx, t, client, location, clusterName, poolName, mk8sWaitPoolActive, func(p *verda.ManagedKubernetesNodePool) (bool, error) {
+	err = waitForNodePool(bodyCtx, t, client, clusterID, poolID, mk8sWaitPoolActive, func(p *verda.ManagedKubernetesNodePool) (bool, error) {
 		if p.State == verda.ManagedKubernetesNodePoolStateDegraded && len(p.Errors) > 0 {
 			return false, nodePoolError(p)
 		}
@@ -384,19 +479,19 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 
 	step("get and list node pools")
 	pool, err = call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.GetNodePool(c, location, clusterName, poolName)
+		return client.ManagedKubernetes.GetNodePool(c, clusterID, poolID)
 	})
 	if err != nil {
 		t.Fatalf("GetNodePool: %v", err)
 	}
 	assertNodePoolSpec(t, "get", pool, poolReq, replicas)
 	pools, err := call(bodyCtx, func(c context.Context) ([]verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.ListNodePools(c, location, clusterName)
+		return client.ManagedKubernetes.ListNodePools(c, clusterID)
 	})
 	if err != nil {
 		t.Fatalf("ListNodePools: %v", err)
 	}
-	if !slices.ContainsFunc(pools, func(p verda.ManagedKubernetesNodePool) bool { return p.Name == poolName }) {
+	if !slices.ContainsFunc(pools, func(p verda.ManagedKubernetesNodePool) bool { return p.ID == poolID && p.DisplayName == poolName }) {
 		t.Errorf("ListNodePools does not contain %s", poolName)
 	}
 
@@ -405,7 +500,7 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	step("scale node pool to zero")
 	zero := 0
 	scaled, err := call(bodyCtx, func(c context.Context) (*verda.ManagedKubernetesNodePool, error) {
-		return client.ManagedKubernetes.UpdateNodePool(c, location, clusterName, poolName, verda.UpdateManagedKubernetesNodePoolRequest{Replicas: &zero})
+		return client.ManagedKubernetes.UpdateNodePool(c, clusterID, poolID, verda.UpdateManagedKubernetesNodePoolRequest{Replicas: &zero})
 	})
 	if err != nil {
 		t.Fatalf("UpdateNodePool replicas=0: %v", err)
@@ -413,7 +508,7 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	if scaled.Replicas != 0 {
 		t.Errorf("UpdateNodePool response replicas = %d, want 0", scaled.Replicas)
 	}
-	err = waitForNodePool(bodyCtx, t, client, location, clusterName, poolName, mk8sWaitPoolScaledDown, func(p *verda.ManagedKubernetesNodePool) (bool, error) {
+	err = waitForNodePool(bodyCtx, t, client, clusterID, poolID, mk8sWaitPoolScaledDown, func(p *verda.ManagedKubernetesNodePool) (bool, error) {
 		return p.Replicas == 0 && p.ReadyReplicas == 0, nil
 	})
 	if err != nil {
@@ -421,27 +516,27 @@ func TestManagedKubernetesLifecycle(t *testing.T) {
 	}
 
 	step("kubeconfig")
-	exerciseKubeconfig(bodyCtx, t, client, budget, location, clusterName, running.ExternalEndpoint)
+	exerciseKubeconfig(bodyCtx, t, client, budget, clusterID, running.ExternalEndpoint)
 
 	step("delete node pool")
-	if err := deleteNodePoolAndWait(bodyCtx, t, client, location, clusterName, poolName, false); err != nil {
-		t.Fatalf("delete node pool %s: %v", poolName, err)
+	if err := deleteNodePoolAndWait(bodyCtx, t, client, clusterID, poolID, false); err != nil {
+		t.Fatalf("delete node pool %s: %v", poolID, err)
 	}
 
 	step("delete cluster")
-	if err := deleteClusterAndWait(bodyCtx, t, client, location, clusterName, false); err != nil {
-		t.Fatalf("delete cluster %s: %v", clusterName, err)
+	if err := deleteClusterAndWait(bodyCtx, t, client, clusterID, false); err != nil {
+		t.Fatalf("delete cluster %s: %v", clusterID, err)
 	}
 	t.Log("lifecycle complete; cleanups verify that no workers or networks remain")
 }
 
 // exerciseKubeconfig creates a kubeconfig, waits until it is ready, checks
 // the list and deletes it. It never logs the kubeconfig YAML.
-func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client, budget cleanupBudget, location, clusterName, endpoint string) {
+func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client, budget cleanupBudget, clusterID, endpoint string) {
 	t.Helper()
 
 	kc, err := call(ctx, func(c context.Context) (*verda.ManagedKubernetesKubeconfig, error) {
-		return client.ManagedKubernetes.CreateKubeconfig(c, location, clusterName, verda.CreateManagedKubernetesKubeconfigRequest{
+		return client.ManagedKubernetes.CreateKubeconfig(c, clusterID, verda.CreateManagedKubernetesKubeconfigRequest{
 			CommonName: mk8sKubeconfigCN,
 			Groups:     []string{mk8sKubeconfigGroup},
 			Duration:   "1h",
@@ -457,7 +552,7 @@ func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client,
 	t.Cleanup(func() {
 		cctx, cancel := budget.context(mk8sCleanupKubeconfig, 4)
 		defer cancel()
-		cleanupKubeconfigs(cctx, t, client, location, clusterName, createdID)
+		cleanupKubeconfigs(cctx, t, client, clusterID, createdID)
 	})
 	if err != nil {
 		t.Fatalf("CreateKubeconfig: %v", err)
@@ -471,7 +566,7 @@ func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client,
 
 	var ready *verda.ManagedKubernetesKubeconfig
 	err = waitFor(ctx, t, "kubeconfig "+kc.ID+" ready", mk8sWaitKubeconfigReady, func(c context.Context) (bool, string, error) {
-		got, err := client.ManagedKubernetes.GetKubeconfig(c, location, clusterName, kc.ID)
+		got, err := client.ManagedKubernetes.GetKubeconfig(c, clusterID, kc.ID)
 		if err != nil {
 			return false, "", err
 		}
@@ -495,7 +590,7 @@ func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client,
 	}
 
 	list, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesKubeconfig, error) {
-		return client.ManagedKubernetes.ListKubeconfigs(c, location, clusterName)
+		return client.ManagedKubernetes.ListKubeconfigs(c, clusterID)
 	})
 	if err != nil {
 		t.Fatalf("ListKubeconfigs: %v", err)
@@ -508,13 +603,13 @@ func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client,
 	}
 
 	err = callErr(ctx, func(c context.Context) error {
-		return client.ManagedKubernetes.DeleteKubeconfig(c, location, clusterName, kc.ID)
+		return client.ManagedKubernetes.DeleteKubeconfig(c, clusterID, kc.ID)
 	})
 	if err != nil {
 		t.Fatalf("DeleteKubeconfig %s: %v", kc.ID, err)
 	}
 	err = waitFor(ctx, t, "kubeconfig "+kc.ID+" deleted", mk8sWaitKubeconfigGone, func(c context.Context) (bool, string, error) {
-		got, err := client.ManagedKubernetes.GetKubeconfig(c, location, clusterName, kc.ID)
+		got, err := client.ManagedKubernetes.GetKubeconfig(c, clusterID, kc.ID)
 		if err == nil {
 			return false, "status=" + got.Status, nil
 		}
@@ -531,19 +626,19 @@ func exerciseKubeconfig(ctx context.Context, t *testing.T, client *verda.Client,
 // cleanupKubeconfigs deletes the run's kubeconfig. Without an id (the POST
 // failed) it deletes every kubeconfig of the cluster with the test's common
 // name.
-func cleanupKubeconfigs(ctx context.Context, t *testing.T, client *verda.Client, location, clusterName, id string) {
+func cleanupKubeconfigs(ctx context.Context, t *testing.T, client *verda.Client, clusterID, id string) {
 	t.Helper()
 
 	ids := []string{id}
 	if id == "" {
 		list, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesKubeconfig, error) {
-			return client.ManagedKubernetes.ListKubeconfigs(c, location, clusterName)
+			return client.ManagedKubernetes.ListKubeconfigs(c, clusterID)
 		})
 		if isAPIError(err, http.StatusNotFound, mk8sReasonClusterNotFound) {
 			return
 		}
 		if err != nil {
-			t.Errorf("cleanup: list kubeconfigs of %s/%s: %v", location, clusterName, err)
+			t.Errorf("cleanup: list kubeconfigs of %s: %v", clusterID, err)
 			return
 		}
 		ids = nil
@@ -554,8 +649,8 @@ func cleanupKubeconfigs(ctx context.Context, t *testing.T, client *verda.Client,
 		}
 	}
 	for _, kcID := range ids {
-		_, err := deleteWithRetry(ctx, t, "kubeconfig "+kcID+" of "+location+"/"+clusterName, true, func(c context.Context) error {
-			return client.ManagedKubernetes.DeleteKubeconfig(c, location, clusterName, kcID)
+		_, err := deleteWithRetry(ctx, t, "kubeconfig "+kcID+" of "+clusterID, true, func(c context.Context) error {
+			return client.ManagedKubernetes.DeleteKubeconfig(c, clusterID, kcID)
 		}, func(err error) bool {
 			return isAPIError(err, http.StatusNotFound, mk8sReasonKubeconfigNotFound, mk8sReasonClusterNotFound)
 		})
@@ -565,10 +660,13 @@ func cleanupKubeconfigs(ctx context.Context, t *testing.T, client *verda.Client,
 	}
 }
 
-// selectMk8sLocation returns a location that is enabled for managed
-// Kubernetes and supports private networks, with the cheapest on-demand
-// instance type available there. It skips when there is none.
-func selectMk8sLocation(ctx context.Context, t *testing.T, client *verda.Client) (location, instanceType string) {
+// selectMk8sLocation returns the first location that is enabled for managed
+// Kubernetes, supports private networks, has an active Kubernetes version
+// and has an on-demand instance type available, with the cheapest such
+// instance type and the versions from selectMk8sVersions. The test is opted
+// in, so it fails when no location qualifies: a skip would let the run pass
+// without testing anything.
+func selectMk8sLocation(ctx context.Context, t *testing.T, client *verda.Client) (location, instanceType, version, upgradeVersion string) {
 	t.Helper()
 
 	enabled, err := call(ctx, client.ManagedKubernetes.GetEnabledLocations)
@@ -586,15 +684,23 @@ func selectMk8sLocation(ctx context.Context, t *testing.T, client *verda.Client)
 
 	for _, code := range enabled.Locations {
 		if !privateNetworks[code] {
+			t.Logf("%s does not support private networks", code)
 			continue
 		}
-		if it, ok := findCheapestOnDemandTypeIn(ctx, t, client, code); ok {
-			return code, it
+		initial, upgrade, ok := selectMk8sVersions(ctx, t, client, code)
+		if !ok {
+			t.Logf("no active Kubernetes version in %s", code)
+			continue
 		}
-		t.Logf("no on-demand instance type is available in %s", code)
+		it, ok := findCheapestOnDemandTypeIn(ctx, t, client, code)
+		if !ok {
+			t.Logf("no on-demand instance type is available in %s", code)
+			continue
+		}
+		return code, it, initial, upgrade
 	}
-	t.Skipf("no location is enabled for managed Kubernetes, supports private networks and has an available on-demand instance type (enabled: %v)", enabled.Locations)
-	return "", ""
+	t.Fatalf("no location is enabled for managed Kubernetes, supports private networks, has an active Kubernetes version and has an available on-demand instance type (enabled: %v)", enabled.Locations)
+	return "", "", "", ""
 }
 
 // findCheapestOnDemandTypeIn returns the available on-demand instance type
@@ -823,12 +929,12 @@ func registerWorkerCheck(t *testing.T, client *verda.Client, budget cleanupBudge
 // 200 state is accepted while waiting, and a transient read error (see
 // isTransient) is polled again. In the test body the DELETE must be
 // accepted, and every read until the 404 must show the deleting phase.
-func deleteClusterAndWait(ctx context.Context, t *testing.T, client *verda.Client, location, clusterName string, inCleanup bool) error {
+func deleteClusterAndWait(ctx context.Context, t *testing.T, client *verda.Client, clusterID string, inCleanup bool) error {
 	t.Helper()
 
-	what := "cluster " + location + "/" + clusterName
+	what := "cluster " + clusterID
 	gone, err := deleteWithRetry(ctx, t, what, inCleanup, func(c context.Context) error {
-		return client.ManagedKubernetes.Delete(c, location, clusterName)
+		return client.ManagedKubernetes.Delete(c, clusterID)
 	}, func(err error) bool {
 		return isAPIError(err, http.StatusNotFound, mk8sReasonClusterNotFound)
 	})
@@ -846,7 +952,7 @@ func deleteClusterAndWait(ctx context.Context, t *testing.T, client *verda.Clien
 		timeout = mk8sCleanupCluster
 	}
 	return waitFor(ctx, t, what+" deleted", timeout, func(c context.Context) (bool, string, error) {
-		cluster, err := client.ManagedKubernetes.Get(c, location, clusterName)
+		cluster, err := client.ManagedKubernetes.Get(c, clusterID)
 		if err == nil {
 			if !inCleanup && cluster.Phase != verda.ManagedKubernetesClusterPhaseDeleting {
 				return false, "", fmt.Errorf("phase after DELETE = %q, want %q", cluster.Phase, verda.ManagedKubernetesClusterPhaseDeleting)
@@ -870,10 +976,10 @@ func deleteClusterAndWait(ctx context.Context, t *testing.T, client *verda.Clien
 // transient read error (see isTransient) is polled again. In the test body
 // the DELETE must be accepted, the cluster must still exist, and every read
 // until the 404 must show the deleting state.
-func deleteNodePoolAndWait(ctx context.Context, t *testing.T, client *verda.Client, location, clusterName, poolName string, inCleanup bool) error {
+func deleteNodePoolAndWait(ctx context.Context, t *testing.T, client *verda.Client, clusterID, poolID string, inCleanup bool) error {
 	t.Helper()
 
-	what := "node pool " + location + "/" + clusterName + "/" + poolName
+	what := "node pool " + clusterID + "/" + poolID
 	poolGone := func(err error) bool {
 		if inCleanup {
 			return isAPIError(err, http.StatusNotFound, mk8sReasonNodePoolNotFound, mk8sReasonClusterNotFound)
@@ -881,7 +987,7 @@ func deleteNodePoolAndWait(ctx context.Context, t *testing.T, client *verda.Clie
 		return isAPIError(err, http.StatusNotFound, mk8sReasonNodePoolNotFound)
 	}
 	gone, err := deleteWithRetry(ctx, t, what, inCleanup, func(c context.Context) error {
-		return client.ManagedKubernetes.DeleteNodePool(c, location, clusterName, poolName)
+		return client.ManagedKubernetes.DeleteNodePool(c, clusterID, poolID)
 	}, poolGone)
 	if err != nil {
 		return err
@@ -897,7 +1003,7 @@ func deleteNodePoolAndWait(ctx context.Context, t *testing.T, client *verda.Clie
 		timeout = mk8sCleanupPool
 	}
 	return waitFor(ctx, t, what+" deleted", timeout, func(c context.Context) (bool, string, error) {
-		pool, err := client.ManagedKubernetes.GetNodePool(c, location, clusterName, poolName)
+		pool, err := client.ManagedKubernetes.GetNodePool(c, clusterID, poolID)
 		if err == nil {
 			if !inCleanup && pool.State != verda.ManagedKubernetesNodePoolStateDeleting {
 				return false, "", fmt.Errorf("state after DELETE = %q, want %q", pool.State, verda.ManagedKubernetesNodePoolStateDeleting)
@@ -949,12 +1055,12 @@ func deleteWithRetry(ctx context.Context, t *testing.T, what string, retryTransi
 
 // waitForCluster polls the cluster until done reports true and returns the
 // last read. On timeout the failure lists the cluster's conditions.
-func waitForCluster(ctx context.Context, t *testing.T, client *verda.Client, location, clusterName string, timeout time.Duration, done func(*verda.ManagedKubernetesCluster) bool) *verda.ManagedKubernetesCluster {
+func waitForCluster(ctx context.Context, t *testing.T, client *verda.Client, clusterID string, timeout time.Duration, done func(*verda.ManagedKubernetesCluster) bool) *verda.ManagedKubernetesCluster {
 	t.Helper()
 
 	var last *verda.ManagedKubernetesCluster
-	err := waitFor(ctx, t, "cluster "+clusterName, timeout, func(c context.Context) (bool, string, error) {
-		cluster, err := client.ManagedKubernetes.Get(c, location, clusterName)
+	err := waitFor(ctx, t, "cluster "+clusterID, timeout, func(c context.Context) (bool, string, error) {
+		cluster, err := client.ManagedKubernetes.Get(c, clusterID)
 		if err != nil {
 			return false, "", err
 		}
@@ -966,17 +1072,17 @@ func waitForCluster(ctx context.Context, t *testing.T, client *verda.Client, loc
 		if last != nil {
 			conditions = describeConditions(last.Conditions)
 		}
-		t.Fatalf("cluster %s: %v; conditions: %s", clusterName, err, conditions)
+		t.Fatalf("cluster %s: %v; conditions: %s", clusterID, err, conditions)
 	}
 	return last
 }
 
 // waitForNodePool polls the pool until done reports true or an error.
-func waitForNodePool(ctx context.Context, t *testing.T, client *verda.Client, location, clusterName, poolName string, timeout time.Duration, done func(*verda.ManagedKubernetesNodePool) (bool, error)) error {
+func waitForNodePool(ctx context.Context, t *testing.T, client *verda.Client, clusterID, poolID string, timeout time.Duration, done func(*verda.ManagedKubernetesNodePool) (bool, error)) error {
 	t.Helper()
 
-	return waitFor(ctx, t, "node pool "+poolName, timeout, func(c context.Context) (bool, string, error) {
-		pool, err := client.ManagedKubernetes.GetNodePool(c, location, clusterName, poolName)
+	return waitFor(ctx, t, "node pool "+poolID, timeout, func(c context.Context) (bool, string, error) {
+		pool, err := client.ManagedKubernetes.GetNodePool(c, clusterID, poolID)
 		if err != nil {
 			return false, "", err
 		}
@@ -999,7 +1105,7 @@ func nodePoolError(pool *verda.ManagedKubernetesNodePool) error {
 	if noCapacity {
 		return fmt.Errorf("%w: %s", errMk8sNoCapacity, strings.Join(parts, "; "))
 	}
-	return fmt.Errorf("node pool %s is degraded: %s", pool.Name, strings.Join(parts, "; "))
+	return fmt.Errorf("node pool %s is degraded: %s", pool.ID, strings.Join(parts, "; "))
 }
 
 // waitFor polls check every mk8sPollInterval until it reports done, returns
@@ -1064,10 +1170,45 @@ func callErr(ctx context.Context, fn func(context.Context) error) error {
 	return fn(c)
 }
 
-func updateClusterVersion(ctx context.Context, client *verda.Client, location, clusterName, version string) (*verda.ManagedKubernetesCluster, error) {
+func updateClusterVersion(ctx context.Context, client *verda.Client, clusterID, version string) (*verda.ManagedKubernetesCluster, error) {
 	return call(ctx, func(c context.Context) (*verda.ManagedKubernetesCluster, error) {
-		return client.ManagedKubernetes.Update(c, location, clusterName, verda.UpdateManagedKubernetesClusterRequest{KubernetesVersion: version})
+		return client.ManagedKubernetes.Update(c, clusterID, verda.UpdateManagedKubernetesClusterRequest{KubernetesVersion: version})
 	})
+}
+
+// findClusterID returns the ID of the v2 cluster with displayName, or "" when
+// there is none.
+func findClusterID(ctx context.Context, client *verda.Client, displayName string) (string, error) {
+	clusters, err := call(ctx, client.ManagedKubernetes.List)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range clusters {
+		if !c.IsLegacy() && c.DisplayName == displayName {
+			return c.ID, nil
+		}
+	}
+	return "", nil
+}
+
+// findNodePoolID returns the ID of the cluster's pool with displayName, or ""
+// when there is none or the cluster is gone.
+func findNodePoolID(ctx context.Context, client *verda.Client, clusterID, displayName string) (string, error) {
+	pools, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesNodePool, error) {
+		return client.ManagedKubernetes.ListNodePools(c, clusterID)
+	})
+	if isAPIError(err, http.StatusNotFound, mk8sReasonClusterNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, p := range pools {
+		if p.DisplayName == displayName {
+			return p.ID, nil
+		}
+	}
+	return "", nil
 }
 
 // requireAPIError fails the test unless err is an *verda.APIError with the
@@ -1144,7 +1285,7 @@ func assertClusterSpec(t *testing.T, source string, got *verda.ManagedKubernetes
 	t.Helper()
 
 	checks := []struct{ field, got, want string }{
-		{"name", got.Name, req.Name},
+		{"display_name", got.DisplayName, req.Name},
 		{"kubernetes_version", got.KubernetesVersion, version},
 		{"location", got.Location, req.Location},
 		{"network", got.NetworkID, req.NetworkID},
@@ -1164,8 +1305,11 @@ func assertClusterSpec(t *testing.T, source string, got *verda.ManagedKubernetes
 func assertNodePoolSpec(t *testing.T, source string, got *verda.ManagedKubernetesNodePool, req verda.CreateManagedKubernetesNodePoolRequest, replicas int) {
 	t.Helper()
 
-	if got.Name != req.Name {
-		t.Errorf("%s: pool name = %q, want %q", source, got.Name, req.Name)
+	if !strings.HasPrefix(got.ID, "mkp_") {
+		t.Errorf("%s: pool ID = %q, want an mkp_ ID", source, got.ID)
+	}
+	if got.DisplayName != req.Name {
+		t.Errorf("%s: pool display_name = %q, want %q", source, got.DisplayName, req.Name)
 	}
 	if got.InstanceType != req.InstanceType {
 		t.Errorf("%s: pool instance_type = %q, want %q", source, got.InstanceType, req.InstanceType)
@@ -1189,10 +1333,10 @@ func describeConditions(conditions []verda.ManagedKubernetesCondition) string {
 	return strings.Join(parts, ", ")
 }
 
-// missingKubeconfigID returns an id in the server's "<cluster>-kc-<suffix>"
-// form that does not exist.
-func missingKubeconfigID(clusterName string) string {
-	return clusterName + "-kc-" + randomHex()
+// missingKubeconfigID returns a kubeconfig ID in the server's "mkk_…" form
+// that does not exist. Hex digits are valid ID characters.
+func missingKubeconfigID() string {
+	return "mkk_" + randomHex()
 }
 
 // randomHex returns 8 random lowercase hex characters. The names only need

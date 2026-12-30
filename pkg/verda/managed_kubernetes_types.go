@@ -16,6 +16,7 @@ package verda
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -49,7 +50,17 @@ type ManagedKubernetesCondition struct {
 
 // ManagedKubernetesCluster represents a managed Kubernetes cluster.
 type ManagedKubernetesCluster struct {
-	Name              string                       `json:"name"`
+	// ID is the server-generated cluster ID ("mkc_…"), sent by the API as
+	// "name". It addresses the cluster in every call and encodes its
+	// location. For a cluster created through the v1 API it is the plain
+	// name given at creation; see IsLegacy.
+	ID string `json:"name"`
+	// DisplayName is the name given at creation.
+	DisplayName string `json:"display_name,omitempty"`
+	// Labels and Annotations are user-defined; system-owned entries are
+	// omitted.
+	Labels            map[string]string            `json:"labels,omitempty"`
+	Annotations       map[string]string            `json:"annotations,omitempty"`
 	KubernetesVersion string                       `json:"kubernetes_version"`
 	Location          string                       `json:"location"`
 	NetworkID         string                       `json:"network"`
@@ -63,14 +74,27 @@ type ManagedKubernetesCluster struct {
 	CreatedAt         time.Time                    `json:"created_at"`
 }
 
-// CreateManagedKubernetesClusterRequest is the body of POST /mk8sclusters.
+// managedKubernetesClusterIDPrefix starts every cluster ID issued by the v2 API.
+const managedKubernetesClusterIDPrefix = "mkc_"
+
+// IsLegacy reports whether the cluster was created through the deprecated v1
+// API. Such a cluster has no generated ID: ID holds its plain name. Whether
+// v2 calls accept that name depends on the API version; DeleteLegacyCluster
+// deletes it through the v1 API.
+func (c ManagedKubernetesCluster) IsLegacy() bool {
+	return !strings.HasPrefix(c.ID, managedKubernetesClusterIDPrefix)
+}
+
+// CreateManagedKubernetesClusterRequest is the body of POST /mk8s.
 // NetworkID, SubnetID, PodCIDR, ServiceCIDR and Location are immutable
 // once the cluster exists.
 type CreateManagedKubernetesClusterRequest struct {
-	// Name becomes the cluster identifier; a DNS-1123 label, max 30
-	// characters on create.
+	// Name becomes the cluster's DisplayName; a DNS-1123 label, unique
+	// within the project. The cluster is addressed by the generated ID
+	// returned on creation.
 	Name string `json:"name"`
-	// KubernetesVersion must exist in the version catalogue.
+	// KubernetesVersion must be an active (non-deprecated) version in the
+	// catalogue; see ManagedKubernetesService.ListVersions.
 	// Whitespace and a leading "v" are tolerated and stripped by the API.
 	KubernetesVersion string `json:"kubernetes_version"`
 	// PodCIDR is the pod IP range; prefix /21 or larger.
@@ -84,11 +108,15 @@ type CreateManagedKubernetesClusterRequest struct {
 	// SubnetID is the ID of the subnet within NetworkID; its CIDR must not
 	// overlap PodCIDR or ServiceCIDR.
 	SubnetID string `json:"subnet"`
+	// Labels and Annotations to set on the cluster. System-reserved keys
+	// are rejected by the API.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 func (r CreateManagedKubernetesClusterRequest) Validate() error {
 	if err := validation.ValidateStruct(&r,
-		validation.Field(&r.Name, validation.Required, validation.Length(1, managedKubernetesNameMaxLength), validation.Match(dns1123LabelRegexp)),
+		validation.Field(&r.Name, validation.Required, validation.Length(1, dns1123LabelMaxLength), validation.Match(dns1123LabelRegexp)),
 		validation.Field(&r.KubernetesVersion, validation.Required),
 		validation.Field(&r.PodCIDR, validation.Required, validation.By(validateIPv4CIDR), validation.By(validatePodCIDRPrefixLength)),
 		validation.Field(&r.ServiceCIDR, validation.Required, validation.By(validateIPv4CIDR)),
@@ -102,16 +130,23 @@ func (r CreateManagedKubernetesClusterRequest) Validate() error {
 }
 
 // UpdateManagedKubernetesClusterRequest is the body of PATCH
-// /mk8sclusters/{location}/{clusterName}. KubernetesVersion is the only
-// mutable field; the API runs the version change as a rolling update.
+// /mk8s/{clusterID}. At least one field must be set.
 type UpdateManagedKubernetesClusterRequest struct {
-	KubernetesVersion string `json:"kubernetes_version"`
+	// KubernetesVersion starts a rolling update to this version. It must be
+	// an active version newer than the current one.
+	KubernetesVersion string `json:"kubernetes_version,omitempty"`
+	// Labels and Annotations are merged by key: supplied entries overwrite
+	// existing values and other entries remain unchanged.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 func (r UpdateManagedKubernetesClusterRequest) Validate() error {
-	return validation.ValidateStruct(&r,
-		validation.Field(&r.KubernetesVersion, validation.Required),
-	)
+	// Empty maps are dropped by omitempty, so they do not count as set.
+	if strings.TrimSpace(r.KubernetesVersion) == "" && len(r.Labels) == 0 && len(r.Annotations) == 0 {
+		return errors.New("at least one of kubernetes_version, labels or annotations is required")
+	}
+	return nil
 }
 
 // ManagedKubernetesVersion is a registered Kubernetes version.
@@ -247,8 +282,20 @@ type ManagedKubernetesNodePoolError struct {
 // ManagedKubernetesNodePool represents a node pool of a managed Kubernetes
 // cluster.
 type ManagedKubernetesNodePool struct {
-	Name          string                           `json:"name"`
-	Replicas      int                              `json:"replicas"`
+	// ID is the server-generated pool ID ("mkp_…"), sent by the API as
+	// "name". It addresses the pool in every call.
+	ID string `json:"name"`
+	// DisplayName is the name given at creation.
+	DisplayName string `json:"display_name,omitempty"`
+	// Labels and Annotations are user-defined; system-owned entries are
+	// omitted.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Replicas    int               `json:"replicas"`
+	InfiniBand  bool              `json:"infiniband"`
+	// MinReplicas and MaxReplicas are the replica bounds; nil when not set.
+	MinReplicas   *int                             `json:"min_replicas,omitempty"`
+	MaxReplicas   *int                             `json:"max_replicas,omitempty"`
 	ReadyReplicas int                              `json:"ready_replicas"`
 	InstanceType  string                           `json:"instance_type"`
 	SSHKeyIDs     []string                         `json:"ssh_key_ids,omitempty"`
@@ -258,48 +305,85 @@ type ManagedKubernetesNodePool struct {
 }
 
 // CreateManagedKubernetesNodePoolRequest is the body of POST
-// /mk8sclusters/{location}/{clusterName}/pools.
+// /mk8s/{clusterID}/pools.
 type CreateManagedKubernetesNodePoolRequest struct {
-	// Name becomes the pool's name; a DNS-1123 label, max 30 characters on
-	// create.
+	// Name becomes the pool's DisplayName; a DNS-1123 label, unique within
+	// the cluster. The pool is addressed by the generated ID returned on
+	// creation.
 	Name string `json:"name"`
-	// Replicas is the desired worker count; nil uses the API default (1).
+	// Replicas is the desired worker count; nil means the API default of 1.
+	// The count, including that default, must lie within MinReplicas and
+	// MaxReplicas.
 	Replicas *int `json:"replicas,omitempty"`
-	// InstanceType is the Verda VM type for the pool's workers.
+	// InfiniBand creates an InfiniBand island for the pool; fixed at
+	// creation and requires MaxReplicas.
+	InfiniBand bool `json:"infiniband,omitempty"`
+	// MinReplicas and MaxReplicas bound the replica count; set at creation.
+	// MaxReplicas also sets the InfiniBand island capacity.
+	MinReplicas *int `json:"min_replicas,omitempty"`
+	MaxReplicas *int `json:"max_replicas,omitempty"`
+	// InstanceType is the Verda VM type for the pool's workers. The API
+	// checks that it is available in the cluster's location.
 	InstanceType string `json:"instance_type"`
 	// SSHKeyIDs authorize the SSH keys injected into each worker (min 1).
 	SSHKeyIDs []string `json:"ssh_key_ids"`
+	// Labels and Annotations to set on the pool. System-reserved keys are
+	// rejected by the API.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 func (r CreateManagedKubernetesNodePoolRequest) Validate() error {
-	return validation.ValidateStruct(&r,
-		validation.Field(&r.Name, validation.Required, validation.Length(1, managedKubernetesNameMaxLength), validation.Match(dns1123LabelRegexp)),
+	if err := validation.ValidateStruct(&r,
+		validation.Field(&r.Name, validation.Required, validation.Length(1, dns1123LabelMaxLength), validation.Match(dns1123LabelRegexp)),
 		validation.Field(&r.Replicas, validation.Min(0)),
+		validation.Field(&r.MinReplicas, validation.Min(0)),
+		validation.Field(&r.MaxReplicas, validation.Min(0)),
 		validation.Field(&r.InstanceType, validation.Required),
 		validation.Field(&r.SSHKeyIDs, validation.Required, validation.Length(1, 0)),
-	)
+	); err != nil {
+		return err
+	}
+	if r.InfiniBand && r.MaxReplicas == nil {
+		return errors.New("max_replicas is required when infiniband is true")
+	}
+	if r.MinReplicas != nil && r.MaxReplicas != nil && *r.MinReplicas > *r.MaxReplicas {
+		return fmt.Errorf("min_replicas (%d) must be less than or equal to max_replicas (%d)", *r.MinReplicas, *r.MaxReplicas)
+	}
+	// Without Replicas the API uses 1 and checks that against the bounds.
+	replicas := 1
+	if r.Replicas != nil {
+		replicas = *r.Replicas
+	}
+	if r.MinReplicas != nil && replicas < *r.MinReplicas {
+		return fmt.Errorf("replicas (%d) must be greater than or equal to min_replicas (%d)", replicas, *r.MinReplicas)
+	}
+	if r.MaxReplicas != nil && replicas > *r.MaxReplicas {
+		return fmt.Errorf("replicas (%d) must be less than or equal to max_replicas (%d)", replicas, *r.MaxReplicas)
+	}
+	return nil
 }
 
 // UpdateManagedKubernetesNodePoolRequest is the body of PATCH
-// /mk8sclusters/{location}/{clusterName}/pools/{poolName}. Replicas is the
-// only mutable field; 0 scales the pool down to zero.
+// /mk8s/{clusterID}/pools/{poolID}. At least one field must be set.
 type UpdateManagedKubernetesNodePoolRequest struct {
-	Replicas *int `json:"replicas"`
+	// Replicas is the desired worker count; 0 scales the pool down to zero.
+	// It must stay within the pool's replica bounds.
+	Replicas *int `json:"replicas,omitempty"`
+	// Labels and Annotations are merged by key: supplied entries overwrite
+	// existing values and other entries remain unchanged.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 func (r UpdateManagedKubernetesNodePoolRequest) Validate() error {
-	return validation.ValidateStruct(&r,
-		validation.Field(&r.Replicas, validation.By(validateReplicasPresent), validation.Min(0)),
-	)
-}
-
-// validateReplicasPresent requires a non-nil replicas pointer;
-// validation.Required would also reject a pointed-at zero, which is a valid value here.
-func validateReplicasPresent(value any) error {
-	if replicas, _ := value.(*int); replicas == nil {
-		return fmt.Errorf("cannot be blank")
+	// Empty maps are dropped by omitempty, so they do not count as set.
+	if r.Replicas == nil && len(r.Labels) == 0 && len(r.Annotations) == 0 {
+		return errors.New("at least one of replicas, labels or annotations is required")
 	}
-	return nil
+	return validation.ValidateStruct(&r,
+		validation.Field(&r.Replicas, validation.Min(0)),
+	)
 }
 
 // Lifecycle statuses of a ManagedKubernetesKubeconfig.
@@ -312,13 +396,16 @@ const (
 // Kubernetes cluster. Kubeconfig (the rendered YAML) is present only on
 // single-GET once Status is ready; NotAfter is set at the same time.
 type ManagedKubernetesKubeconfig struct {
-	ID          string     `json:"id"`
-	DisplayName string     `json:"display_name,omitempty"`
-	CommonName  string     `json:"common_name"`
-	Groups      []string   `json:"groups,omitempty"`
-	Status      string     `json:"status"`
-	NotAfter    *time.Time `json:"not_after,omitempty"`
-	Kubeconfig  string     `json:"kubeconfig,omitempty"`
+	// ID is the server-generated kubeconfig ID ("mkk_…").
+	ID          string            `json:"id"`
+	DisplayName string            `json:"display_name,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	CommonName  string            `json:"common_name"`
+	Groups      []string          `json:"groups,omitempty"`
+	Status      string            `json:"status"`
+	NotAfter    *time.Time        `json:"not_after,omitempty"`
+	Kubeconfig  string            `json:"kubeconfig,omitempty"`
 }
 
 // String returns the kubeconfig record with the Kubeconfig YAML redacted;
@@ -362,7 +449,7 @@ func (k ManagedKubernetesKubeconfig) redacted() redactedManagedKubernetesKubecon
 }
 
 // CreateManagedKubernetesKubeconfigRequest is the body of POST
-// /mk8sclusters/{location}/{clusterName}/kubeconfigs.
+// /mk8s/{clusterID}/kubeconfigs. The API generates the kubeconfig's ID.
 type CreateManagedKubernetesKubeconfigRequest struct {
 	// CommonName is the cert CN; control-plane identities ("system:*") are rejected.
 	CommonName string `json:"common_name"`
@@ -375,6 +462,10 @@ type CreateManagedKubernetesKubeconfigRequest struct {
 	// Duration is the cert lifetime in Go duration syntax (e.g. "720h");
 	// minimum 1 hour. Omitted defaults to 90 days.
 	Duration string `json:"duration,omitempty"`
+	// Labels and Annotations to set on the kubeconfig. System-reserved keys
+	// are rejected by the API.
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 func (r CreateManagedKubernetesKubeconfigRequest) Validate() error {
@@ -429,30 +520,8 @@ func validateKubeconfigDuration(value any) error {
 	return nil
 }
 
-// Name length limits for clusters and node pools. The API accepts at most
-// managedKubernetesNameMaxLength characters when a cluster or pool is
-// created, and checks the length on create only. Paths of existing
-// resources are therefore validated against the DNS-1123 label limit, so
-// that resources with longer names stay reachable.
-const (
-	managedKubernetesNameMaxLength = 30
-	dns1123LabelMaxLength          = 63
-)
-
-// validateManagedKubernetesName checks a cluster or pool name: a DNS-1123
-// label of at most maxLen characters.
-func validateManagedKubernetesName(field, value string, maxLen int) error {
-	if value == "" {
-		return fmt.Errorf("%s must not be empty", field)
-	}
-	if len(value) > maxLen {
-		return fmt.Errorf("%s must be at most %d characters", field, maxLen)
-	}
-	if !dns1123LabelRegexp.MatchString(value) {
-		return fmt.Errorf("%s %q must be a DNS-1123 label", field, value)
-	}
-	return nil
-}
+// dns1123LabelMaxLength is the maximum length of a cluster or pool name.
+const dns1123LabelMaxLength = 63
 
 var dns1123LabelRegexp = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 

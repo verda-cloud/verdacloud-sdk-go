@@ -16,73 +16,56 @@ package verda
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
 )
 
 const (
-	managedKubernetesBasePath = "/mk8sclusters"
-	// managedKubernetesVersionsPath is served by the v2 API (/v1/mk8s).
-	managedKubernetesVersionsPath = "/mk8s/versions"
+	managedKubernetesBasePath = "/mk8s"
+	// managedKubernetesLegacyBasePath is the deprecated v1 API, used only by
+	// DeleteLegacyCluster.
+	managedKubernetesLegacyBasePath = "/mk8sclusters"
 )
 
+// ManagedKubernetesService talks to the managed Kubernetes API (/v1/mk8s).
+//
+// Clusters, node pools and kubeconfigs are addressed by server-generated IDs
+// ("mkc_…", "mkp_…", "mkk_…") returned in the ID field on creation. A
+// cluster ID also encodes the cluster's location, so no method takes a
+// location. Clusters created through the deprecated v1 API have no ID; see
+// ManagedKubernetesCluster.IsLegacy.
 type ManagedKubernetesService struct {
 	client *Client
 }
 
-// clusterPath returns the API path of a cluster. Every user-supplied path
-// segment is validated and escaped so that it stays a single segment.
-func (s *ManagedKubernetesService) clusterPath(location, clusterName string) (string, error) {
-	loc, err := pathSegment("location", location)
-	if err != nil {
-		return "", err
+// reservedClusterIDs are the static routes next to /mk8s/{clusterID}. A
+// cluster addressed by one of these words would reach that route instead, so
+// they are rejected as cluster IDs.
+var reservedClusterIDs = []string{"versions", "enabled_locations"}
+
+// clusterPath returns the API path of a cluster followed by suffix. Every
+// user-supplied path segment is validated and escaped so that it stays a
+// single segment.
+func (s *ManagedKubernetesService) clusterPath(clusterID, suffix string) (string, error) {
+	if slices.Contains(reservedClusterIDs, clusterID) {
+		return "", fmt.Errorf("clusterID %q is a reserved path of the managed Kubernetes API, not a cluster", clusterID)
 	}
-	if err := validateManagedKubernetesName("clusterName", clusterName, dns1123LabelMaxLength); err != nil {
-		return "", err
-	}
-	return managedKubernetesBasePath + "/" + loc + "/" + url.PathEscape(clusterName), nil
+	return joinPath(managedKubernetesBasePath, "clusterID", clusterID, suffix)
 }
 
-func (s *ManagedKubernetesService) nodePoolsPath(location, clusterName string) (string, error) {
-	base, err := s.clusterPath(location, clusterName)
-	if err != nil {
-		return "", err
+func (s *ManagedKubernetesService) childPath(clusterID, collection, field, id string) (string, error) {
+	base, err := s.clusterPath(clusterID, "/"+collection)
+	if err != nil || field == "" {
+		return base, err
 	}
-	return base + "/pools", nil
+	return joinPath(base, field, id, "")
 }
 
-func (s *ManagedKubernetesService) nodePoolPath(location, clusterName, poolName string) (string, error) {
-	base, err := s.nodePoolsPath(location, clusterName)
-	if err != nil {
-		return "", err
-	}
-	if err := validateManagedKubernetesName("poolName", poolName, dns1123LabelMaxLength); err != nil {
-		return "", err
-	}
-	return base + "/" + url.PathEscape(poolName), nil
-}
-
-func (s *ManagedKubernetesService) kubeconfigsPath(location, clusterName string) (string, error) {
-	base, err := s.clusterPath(location, clusterName)
-	if err != nil {
-		return "", err
-	}
-	return base + "/kubeconfigs", nil
-}
-
-func (s *ManagedKubernetesService) kubeconfigPath(location, clusterName, id string) (string, error) {
-	base, err := s.kubeconfigsPath(location, clusterName)
-	if err != nil {
-		return "", err
-	}
-	segment, err := pathSegment("id", id)
-	if err != nil {
-		return "", err
-	}
-	return base + "/" + segment, nil
-}
-
+// List returns the project's clusters, sorted by name. The list includes
+// clusters created through the deprecated v1 API (see
+// ManagedKubernetesCluster.IsLegacy).
 func (s *ManagedKubernetesService) List(ctx context.Context) ([]ManagedKubernetesCluster, error) {
 	clusters, _, err := getRequest[[]ManagedKubernetesCluster](ctx, s.client, managedKubernetesBasePath)
 	if err != nil {
@@ -91,8 +74,8 @@ func (s *ManagedKubernetesService) List(ctx context.Context) ([]ManagedKubernete
 	return clusters, nil
 }
 
-func (s *ManagedKubernetesService) Get(ctx context.Context, location, clusterName string) (*ManagedKubernetesCluster, error) {
-	path, err := s.clusterPath(location, clusterName)
+func (s *ManagedKubernetesService) Get(ctx context.Context, clusterID string) (*ManagedKubernetesCluster, error) {
+	path, err := s.clusterPath(clusterID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +87,8 @@ func (s *ManagedKubernetesService) Get(ctx context.Context, location, clusterNam
 	return &cluster, nil
 }
 
+// Create creates a cluster. The returned cluster's ID addresses it in every
+// other call; req.Name becomes its DisplayName.
 func (s *ManagedKubernetesService) Create(ctx context.Context, req CreateManagedKubernetesClusterRequest) (*ManagedKubernetesCluster, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
@@ -116,12 +101,14 @@ func (s *ManagedKubernetesService) Create(ctx context.Context, req CreateManaged
 	return &cluster, nil
 }
 
-func (s *ManagedKubernetesService) Update(ctx context.Context, location, clusterName string, req UpdateManagedKubernetesClusterRequest) (*ManagedKubernetesCluster, error) {
+// Update changes the Kubernetes version (a rolling update), labels or
+// annotations of a cluster.
+func (s *ManagedKubernetesService) Update(ctx context.Context, clusterID string, req UpdateManagedKubernetesClusterRequest) (*ManagedKubernetesCluster, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
-	path, err := s.clusterPath(location, clusterName)
+	path, err := s.clusterPath(clusterID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -135,8 +122,29 @@ func (s *ManagedKubernetesService) Update(ctx context.Context, location, cluster
 
 // Delete schedules the cluster for deletion (async; poll Get until it
 // returns an *APIError with StatusCode 404).
-func (s *ManagedKubernetesService) Delete(ctx context.Context, location, clusterName string) error {
-	path, err := s.clusterPath(location, clusterName)
+func (s *ManagedKubernetesService) Delete(ctx context.Context, clusterID string) error {
+	path, err := s.clusterPath(clusterID, "")
+	if err != nil {
+		return err
+	}
+
+	_, err = deleteRequestAllowEmptyResponse(ctx, s.client, path)
+	return err
+}
+
+// DeleteLegacyCluster deletes a cluster created through the deprecated v1
+// API, addressed by its location and name, through the v1 endpoint
+// (DELETE /v1/mk8sclusters/{location}/{name}).
+//
+// Deprecated: Delete accepts the name of a v1 cluster as its ID where the API
+// resolves v1 names on v2 paths. DeleteLegacyCluster is kept for APIs that
+// do not, and is removed once the v1 API is shut down.
+func (s *ManagedKubernetesService) DeleteLegacyCluster(ctx context.Context, location, clusterName string) error {
+	base, err := joinPath(managedKubernetesLegacyBasePath, "location", location, "")
+	if err != nil {
+		return err
+	}
+	path, err := joinPath(base, "clusterName", clusterName, "")
 	if err != nil {
 		return err
 	}
@@ -179,7 +187,7 @@ func (s *ManagedKubernetesService) ListVersions(ctx context.Context, opts *ListM
 	if opts.Default != nil {
 		params.Set("default", strconv.FormatBool(*opts.Default))
 	}
-	path := managedKubernetesVersionsPath
+	path := managedKubernetesBasePath + "/versions"
 	if len(params) > 0 {
 		path += "?" + params.Encode()
 	}
@@ -200,8 +208,8 @@ func (s *ManagedKubernetesService) ListVersions(ctx context.Context, opts *ListM
 	return versions, nil
 }
 
-func (s *ManagedKubernetesService) ListNodePools(ctx context.Context, location, clusterName string) ([]ManagedKubernetesNodePool, error) {
-	path, err := s.nodePoolsPath(location, clusterName)
+func (s *ManagedKubernetesService) ListNodePools(ctx context.Context, clusterID string) ([]ManagedKubernetesNodePool, error) {
+	path, err := s.childPath(clusterID, "pools", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -213,8 +221,8 @@ func (s *ManagedKubernetesService) ListNodePools(ctx context.Context, location, 
 	return pools, nil
 }
 
-func (s *ManagedKubernetesService) GetNodePool(ctx context.Context, location, clusterName, poolName string) (*ManagedKubernetesNodePool, error) {
-	path, err := s.nodePoolPath(location, clusterName, poolName)
+func (s *ManagedKubernetesService) GetNodePool(ctx context.Context, clusterID, poolID string) (*ManagedKubernetesNodePool, error) {
+	path, err := s.childPath(clusterID, "pools", "poolID", poolID)
 	if err != nil {
 		return nil, err
 	}
@@ -226,12 +234,14 @@ func (s *ManagedKubernetesService) GetNodePool(ctx context.Context, location, cl
 	return &pool, nil
 }
 
-func (s *ManagedKubernetesService) CreateNodePool(ctx context.Context, location, clusterName string, req CreateManagedKubernetesNodePoolRequest) (*ManagedKubernetesNodePool, error) {
+// CreateNodePool creates a node pool. The returned pool's ID addresses it in
+// every other call; req.Name becomes its DisplayName.
+func (s *ManagedKubernetesService) CreateNodePool(ctx context.Context, clusterID string, req CreateManagedKubernetesNodePoolRequest) (*ManagedKubernetesNodePool, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
-	path, err := s.nodePoolsPath(location, clusterName)
+	path, err := s.childPath(clusterID, "pools", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -243,12 +253,14 @@ func (s *ManagedKubernetesService) CreateNodePool(ctx context.Context, location,
 	return &pool, nil
 }
 
-func (s *ManagedKubernetesService) UpdateNodePool(ctx context.Context, location, clusterName, poolName string, req UpdateManagedKubernetesNodePoolRequest) (*ManagedKubernetesNodePool, error) {
+// UpdateNodePool changes the desired replica count, labels or annotations of
+// a node pool.
+func (s *ManagedKubernetesService) UpdateNodePool(ctx context.Context, clusterID, poolID string, req UpdateManagedKubernetesNodePoolRequest) (*ManagedKubernetesNodePool, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
-	path, err := s.nodePoolPath(location, clusterName, poolName)
+	path, err := s.childPath(clusterID, "pools", "poolID", poolID)
 	if err != nil {
 		return nil, err
 	}
@@ -262,8 +274,8 @@ func (s *ManagedKubernetesService) UpdateNodePool(ctx context.Context, location,
 
 // DeleteNodePool schedules the pool for deletion (async; poll GetNodePool
 // until it returns an *APIError with StatusCode 404).
-func (s *ManagedKubernetesService) DeleteNodePool(ctx context.Context, location, clusterName, poolName string) error {
-	path, err := s.nodePoolPath(location, clusterName, poolName)
+func (s *ManagedKubernetesService) DeleteNodePool(ctx context.Context, clusterID, poolID string) error {
+	path, err := s.childPath(clusterID, "pools", "poolID", poolID)
 	if err != nil {
 		return err
 	}
@@ -274,8 +286,8 @@ func (s *ManagedKubernetesService) DeleteNodePool(ctx context.Context, location,
 
 // ListKubeconfigs returns the cluster's kubeconfigs with metadata and status
 // only; the rendered YAML is never included. Use GetKubeconfig for content.
-func (s *ManagedKubernetesService) ListKubeconfigs(ctx context.Context, location, clusterName string) ([]ManagedKubernetesKubeconfig, error) {
-	path, err := s.kubeconfigsPath(location, clusterName)
+func (s *ManagedKubernetesService) ListKubeconfigs(ctx context.Context, clusterID string) ([]ManagedKubernetesKubeconfig, error) {
+	path, err := s.childPath(clusterID, "kubeconfigs", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -289,8 +301,8 @@ func (s *ManagedKubernetesService) ListKubeconfigs(ctx context.Context, location
 
 // GetKubeconfig returns one kubeconfig. The rendered YAML in the Kubeconfig
 // field, and NotAfter, are present only once Status is ready.
-func (s *ManagedKubernetesService) GetKubeconfig(ctx context.Context, location, clusterName, id string) (*ManagedKubernetesKubeconfig, error) {
-	path, err := s.kubeconfigPath(location, clusterName, id)
+func (s *ManagedKubernetesService) GetKubeconfig(ctx context.Context, clusterID, kubeconfigID string) (*ManagedKubernetesKubeconfig, error) {
+	path, err := s.childPath(clusterID, "kubeconfigs", "kubeconfigID", kubeconfigID)
 	if err != nil {
 		return nil, err
 	}
@@ -304,12 +316,12 @@ func (s *ManagedKubernetesService) GetKubeconfig(ctx context.Context, location, 
 
 // CreateKubeconfig issues a client certificate and returns the new
 // kubeconfig record with Status pending; poll GetKubeconfig until ready.
-func (s *ManagedKubernetesService) CreateKubeconfig(ctx context.Context, location, clusterName string, req CreateManagedKubernetesKubeconfigRequest) (*ManagedKubernetesKubeconfig, error) {
+func (s *ManagedKubernetesService) CreateKubeconfig(ctx context.Context, clusterID string, req CreateManagedKubernetesKubeconfigRequest) (*ManagedKubernetesKubeconfig, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
 
-	path, err := s.kubeconfigsPath(location, clusterName)
+	path, err := s.childPath(clusterID, "kubeconfigs", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -323,8 +335,8 @@ func (s *ManagedKubernetesService) CreateKubeconfig(ctx context.Context, locatio
 
 // DeleteKubeconfig schedules the kubeconfig for deletion (async; 202).
 // Already-downloaded copies are not revoked and keep working until expiry.
-func (s *ManagedKubernetesService) DeleteKubeconfig(ctx context.Context, location, clusterName, id string) error {
-	path, err := s.kubeconfigPath(location, clusterName, id)
+func (s *ManagedKubernetesService) DeleteKubeconfig(ctx context.Context, clusterID, kubeconfigID string) error {
+	path, err := s.childPath(clusterID, "kubeconfigs", "kubeconfigID", kubeconfigID)
 	if err != nil {
 		return err
 	}
