@@ -91,7 +91,7 @@ client.Middleware.AddRequestMiddleware(func(next verda.RequestHandler) verda.Req
 })
 ```
 
-Default middleware includes: authentication, JSON content-type, user agent, error handling, and logging when a logger is set. Retries are not on by default; see [Retries](#retries).
+Default middleware includes: authentication, JSON content-type, user agent, error handling, and logging when a logger is set. Retries are not on by default; see [Retries](#retries). Before you write your own, read [Custom Request Middleware](#custom-request-middleware).
 
 ## Usage
 
@@ -544,7 +544,7 @@ err = client.ManagedKubernetes.Delete(ctx, "FIN-03", "my-cluster")
 
 `Kubeconfig` holds a client private key. The SDK redacts it when a kubeconfig is printed with a valid
 `fmt` verb (malformed directives such as `%w` outside `fmt.Errorf` bypass this; `go vet` reports them)
-and leaves kubeconfig responses out of debug logs. Deleting a kubeconfig does not revoke copies already
+and in debug logs. Deleting a kubeconfig does not revoke copies already
 downloaded; they work until the certificate expires.
 
 ### Inference
@@ -572,8 +572,8 @@ keys, err := client.Inference.ListAPIKeys(ctx) // masked
 err = client.Inference.DeleteAPIKey(ctx, key.ID)
 ```
 
-`CreatedInferenceAPIKey` redacts `Key` when printed with `fmt`, and debug logging skips
-`/inference/api-keys` requests. JSON encoding keeps the key.
+`CreatedInferenceAPIKey` redacts `Key` when printed with `fmt`, and debug logging redacts it in
+`/inference/api-keys` bodies. JSON encoding keeps the key.
 
 ### Other Services
 
@@ -666,7 +666,7 @@ Retries are off by default. Enable them by adding the retry middleware:
 client.AddRequestMiddleware(verda.ExponentialBackoffRetryMiddleware(3, 500*time.Millisecond, client.Logger))
 ```
 
-The middleware retries with exponential backoff (±50% jitter). Which requests it retries depends on the HTTP method:
+The middleware retries with exponential backoff (up to 20 seconds, ±50% jitter). Which requests it retries depends on the HTTP method:
 
 | Method | Retried on |
 |--------|------------|
@@ -680,12 +680,20 @@ Other behavior to know:
 - A wait never exceeds 30 seconds. A `Retry-After` header (seconds or an HTTP date) on a 429 or 503 raises the wait up to that ceiling, so the cap can be shorter than what the server asked for.
 - Retrying stops when the request's context is done. The total time of a call can reach `(retries+1) × HTTPClient.Timeout` plus the waits, so set a context deadline if you need a bound.
 - A request with a body is retried only if the body can be sent again (`http.Request.GetBody` is set; `NewRequest` does this for `bytes.Reader`, `strings.Reader` and similar). A middleware that transforms the body must also update `GetBody` and `ContentLength`, or a retry sends the original bytes.
-- The middleware wraps the real HTTP call, so code a custom middleware runs after `next(ctx)` now runs after the response comes back. For a non-2xx status `next(ctx)` returns the `*APIError` (a transport failure returns an error that wraps the transport's). A middleware that wraps that error does not change what `Do` returns: you still get the response and the `*APIError`.
 - GET retries include permanent transport failures such as an untrusted TLS certificate, so a misconfigured base URL fails only after the retries are used up. A redirect that the redirect policy refuses (10 hops, or an error from your `CheckRedirect`) is not retried.
 - Retrying a write after a dial failure assumes a transport that fires `httptrace` callbacks and does not retry writes itself, as `net/http.Transport` does. With another transport, set `Response.Request` and avoid retrying writes inside it, or do not rely on write retries.
 - If your `http.Client` has a transport that also retries, a failure is retried by both.
 - Calls that bypass the middleware chain are not retried: instance create and actions, volume create and actions, SSH key and startup script create, the instance type availability check, and the OAuth token requests.
-- Error text from `/token` and `/kubeconfigs` paths is not written to the debug logs, because it can echo secrets.
+
+### Custom Request Middleware
+
+A request middleware wraps the real HTTP call. This also holds when you do not use the retry middleware:
+
+- Every call to `next(ctx)` sends a request, and code after it runs once the response is back. It can no longer change or stop that request. Older SDK versions sent the request only after all middleware had returned, so move header changes and checks before `next(ctx)`.
+- For a non-2xx status `next(ctx)` returns an error that wraps the `*APIError`: match it with `errors.As`, not with a type assertion. Wrapping that error does not change what `Do` returns: you still get the response and the `*APIError` itself.
+- If a middleware returns its own error after the server answered, `Do` returns the response together with an error that names the status, for example `request middleware failed after the server answered 201`. Service methods return only the error. The write may have taken effect, so check the server before you repeat it. A value the API shows only once, such as a new inference API key, is lost in that case.
+- Set and delete headers with `ctx.Headers.Set` and `ctx.Headers.Del`. If you assign a new map to `ctx.Headers`, its headers are added to the caller's, and nothing is removed.
+- If you replace `ctx.Request`, the new request is the one that is sent, including the bearer token.
 
 ### Debug Logging
 
@@ -711,7 +719,7 @@ export VERDA_DEBUG=true
 go run main.go
 ```
 
-Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on `/token` and `/kubeconfigs` paths, where error bodies and error text are omitted. `WithDebugLogging(true)` also enables basic request timing logs.
+Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/token`, `/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where error bodies, error text and error codes are omitted and only the status is logged. `WithDebugLogging(true)` also enables basic request timing logs.
 
 Useful for debugging API issues. In production, leave it off.
 
