@@ -98,7 +98,7 @@ func newRetryClientAt(t *testing.T, path string, retries int, handler func(hit i
 func writeAPIError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	fmt.Fprintf(w, `{"code":"err","message":%q}`, msg)
+	_, _ = fmt.Fprintf(w, `{"code":"err","message":%q}`, msg)
 }
 
 func doRetryRequest(t *testing.T, c *Client, ctx context.Context, method string, body []byte, out any) (*Response, error) {
@@ -137,7 +137,7 @@ func TestDo_WithoutRetryMiddleware(t *testing.T) {
 
 	t.Run("success decodes the body", func(t *testing.T) {
 		client, hits := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
-			fmt.Fprint(w, `{"name":"ok"}`)
+			_, _ = fmt.Fprint(w, `{"name":"ok"}`)
 		})
 		var out struct{ Name string }
 		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, &out); err != nil {
@@ -179,7 +179,7 @@ func TestDo_LoggingMiddlewareSeesRealError(t *testing.T) {
 
 func TestDo_MiddlewareSkippingNextStillSends(t *testing.T) {
 	client, hits := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	client.AddRequestMiddleware(func(RequestHandler) RequestHandler {
 		return func(*RequestContext) error { return nil } // never calls next
@@ -242,7 +242,7 @@ func TestDo_HeaderDeletedByMiddlewareIsNotSent(t *testing.T) {
 	var got http.Header
 	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
@@ -278,7 +278,7 @@ func TestRetry_ReadMethodsRetryServerErrors(t *testing.T) {
 					writeAPIError(w, http.StatusServiceUnavailable, "try later")
 					return
 				}
-				fmt.Fprint(w, `{"name":"ok"}`)
+				_, _ = fmt.Fprint(w, `{"name":"ok"}`)
 			})
 			req, err := client.NewRequest(context.Background(), http.MethodGet, retryTestPath, nil)
 			if err != nil {
@@ -332,7 +332,7 @@ func TestRetry_ReadTransportErrors(t *testing.T) {
 			if hit == 1 {
 				abortConnection()
 			}
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(noKeepAliveClient()))
 		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -346,11 +346,11 @@ func TestRetry_ReadTransportErrors(t *testing.T) {
 		client, hits := newRetryClient(t, 3, func(hit int, w http.ResponseWriter, _ *http.Request) {
 			if hit == 1 {
 				w.Header().Set("Content-Length", "100")
-				fmt.Fprint(w, `{"na`)
+				_, _ = fmt.Fprint(w, `{"na`)
 				w.(http.Flusher).Flush()
 				abortConnection()
 			}
-			fmt.Fprint(w, `{"name":"ok"}`)
+			_, _ = fmt.Fprint(w, `{"name":"ok"}`)
 		}, WithHTTPClient(noKeepAliveClient()))
 		var out struct{ Name string }
 		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, &out); err != nil {
@@ -424,7 +424,7 @@ func TestRetry_RetryAfterHeaderIsHonored(t *testing.T) {
 			writeAPIError(w, http.StatusServiceUnavailable, "busy")
 			return
 		}
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	start := time.Now()
 	if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err != nil {
@@ -620,7 +620,7 @@ func TestRetry_BodyHandling(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		})
 		logger := &syncLogger{}
 		client.AddRequestMiddleware(DebugLoggingMiddleware(logger))
@@ -659,7 +659,7 @@ func TestRetry_SensitivePathsDoNotLogErrorText(t *testing.T) {
 	const (
 		msgSecret    = "SECRET-IN-MESSAGE"
 		detailSecret = "SECRET-IN-DETAILS"
-		rawSecret    = "SECRET-IN-RAW-BODY"
+		rawSecret    = "SECRET-IN-RAW-BODY" //nolint:gosec // test marker, not a credential
 	)
 	bodies := map[string]string{
 		"message":      fmt.Sprintf(`{"code":"err","message":%q}`, msgSecret),
@@ -672,7 +672,7 @@ func TestRetry_SensitivePathsDoNotLogErrorText(t *testing.T) {
 		logger := &syncLogger{}
 		client, _ := newRetryClientAt(t, path, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, bodies[kind])
+			_, _ = fmt.Fprint(w, bodies[kind])
 		}, WithLogger(logger))
 		AddDetailedDebugLogging(client)
 		req, err := client.NewRequest(context.Background(), method, path, nil)
@@ -716,7 +716,7 @@ func TestDo_HeadersSetDirectlyOnTheRequestAreSent(t *testing.T) {
 			writeAPIError(w, http.StatusServiceUnavailable, "busy")
 			return
 		}
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
@@ -742,7 +742,7 @@ func TestDo_HeaderOfTheCallersRequestDeletedByMiddlewareIsNotSent(t *testing.T) 
 	var got http.Header
 	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
@@ -953,7 +953,7 @@ func TestDo_MiddlewareWrappingNextErrorKeepsTheResult(t *testing.T) {
 }
 
 func TestDo_HeadersOfTheChainStayOnTheCallersRequest(t *testing.T) {
-	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{}`) })
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{}`) })
 	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
 			ctx.Headers.Set("X-Request-Id", "abc")
@@ -993,14 +993,14 @@ func TestRetry_StackedMiddlewaresReportCancellationOnce(t *testing.T) {
 }
 
 func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
-	const secret = "SECRET-IN-RAW-BODY"
+	const secret = "SECRET-IN-RAW-BODY" //nolint:gosec // test marker, not a credential
 	const sensitivePath = "/clusters/c1/kubeconfigs"
 
 	t.Run("a middleware swaps the URL and restores it after next", func(t *testing.T) {
 		logger := &syncLogger{}
 		client, _ := newRetryClientAt(t, sensitivePath, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, secret)
+			_, _ = fmt.Fprint(w, secret)
 		}, WithLogger(logger))
 		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
 			return func(ctx *RequestContext) error {
@@ -1037,7 +1037,7 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 		defer ms.Close()
 		ms.SetHandler(http.MethodGet, sensitivePath, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, secret)
+			_, _ = fmt.Fprint(w, secret)
 		})
 		client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == sensitivePath {
@@ -1064,7 +1064,7 @@ func TestRetry_ReplayBodyIsClosedOnceWhenTheTransportClosesIt(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	})
 	req, tracked := newTrackedRequest(t, client, http.MethodPost, []byte(`{"a":1}`))
 	if _, err := client.Do(req, nil); err != nil {
@@ -1105,7 +1105,7 @@ func TestRetry_MethodSentIsClassifiedOnTransportErrors(t *testing.T) {
 	var calls atomic.Int32
 	client, hits := newRetryClient(t, 3, func(_ int, w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprint(w, `{}`)
+		_, _ = fmt.Fprint(w, `{}`)
 	}, WithHTTPClient(&http.Client{Transport: failingRT(func(r *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		resp, err := http.DefaultTransport.RoundTrip(r) // the POST really is written

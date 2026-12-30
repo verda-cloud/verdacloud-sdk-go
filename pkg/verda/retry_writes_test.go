@@ -70,7 +70,7 @@ func TestRetry_EarlyAnswerBeforeBodyIsRead(t *testing.T) {
 				n, _ := io.Copy(io.Discard, r.Body) //nolint:errcheck // length compared below
 				secondLen.Store(n)
 				w.WriteHeader(http.StatusCreated)
-				fmt.Fprint(w, `{}`)
+				_, _ = fmt.Fprint(w, `{}`)
 			})
 			req, err := client.NewRequest(context.Background(), tc.method, retryTestPath, &largeSlowBody{remaining: size, delay: 2 * time.Millisecond})
 			if err != nil {
@@ -133,7 +133,7 @@ func TestRetry_WriteRetriedOn429(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		})
 		if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, data, nil); err != nil {
 			t.Fatal(err)
@@ -148,12 +148,12 @@ func TestRetry_WriteRetriedOn429(t *testing.T) {
 			if hit == 1 {
 				w.Header().Set("Content-Length", "100")
 				w.WriteHeader(http.StatusTooManyRequests)
-				fmt.Fprint(w, `{"mess`)
+				_, _ = fmt.Fprint(w, `{"mess`)
 				w.(http.Flusher).Flush()
 				abortConnection()
 			}
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(noKeepAliveClient()))
 		if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, []byte(`{}`), nil); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -173,7 +173,7 @@ func TestRetry_WriteTransportErrors(t *testing.T) {
 		var calls atomic.Int32
 		client, hits := newRetryClient(t, 3, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(&http.Client{Transport: failingRT(func(r *http.Request) (*http.Response, error) {
 			if calls.Add(1) == 1 {
 				return nil, dialError()
@@ -192,7 +192,7 @@ func TestRetry_WriteTransportErrors(t *testing.T) {
 		var calls atomic.Int32
 		client, _ := newRetryClient(t, 3, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(&http.Client{Transport: failingRT(func(r *http.Request) (*http.Response, error) {
 			if calls.Add(1) == 1 {
 				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -211,7 +211,7 @@ func TestRetry_WriteTransportErrors(t *testing.T) {
 		var calls atomic.Int32
 		client, hits := newRetryClient(t, 3, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(&http.Client{Transport: failingRT(func(r *http.Request) (*http.Response, error) {
 			calls.Add(1)
 			resp, err := http.DefaultTransport.RoundTrip(r) // really sends and writes the request
@@ -430,7 +430,7 @@ func TestRetry_RedirectPolicyIsPreserved(t *testing.T) {
 		custom := func(*http.Request, []*http.Request) error { return nil }
 		hc := &http.Client{CheckRedirect: custom}
 		client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		}, WithHTTPClient(hc))
 		before := reflect.ValueOf(hc.CheckRedirect).Pointer()
 
@@ -450,7 +450,7 @@ func TestRetry_RedirectPolicyIsPreserved(t *testing.T) {
 		}
 
 		plain := &http.Client{}
-		client2, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{}`) }, WithHTTPClient(plain))
+		client2, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{}`) }, WithHTTPClient(plain))
 		if _, err := doRetryRequest(t, client2, context.Background(), http.MethodGet, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -466,7 +466,7 @@ func TestRetry_CallerTraceStillFires(t *testing.T) {
 		GotConn:      func(httptrace.GotConnInfo) { gotConn.Add(1) },
 		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Add(1) },
 	}
-	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{}`) })
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{}`) })
 	ctx := httptrace.WithClientTrace(context.Background(), trace)
 	if _, err := doRetryRequest(t, client, ctx, http.MethodGet, nil, nil); err != nil {
 		t.Fatal(err)
