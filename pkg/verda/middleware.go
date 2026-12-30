@@ -35,6 +35,11 @@ type RequestContext struct {
 	Query   url.Values
 	Request *http.Request
 	Client  *Client
+
+	// state is what Client.Do really sent and got back, whatever a middleware
+	// changes in this context or returns as an error. It is nil in a context that
+	// Do did not build.
+	state *doState
 }
 
 // Context returns the context of the underlying request, or context.Background() if there is none

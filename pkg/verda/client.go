@@ -243,6 +243,8 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	// Snapshot middleware to avoid race conditions
 	requestMiddleware, responseMiddleware := c.Middleware.Snapshot()
 
+	// State of the attempts is local to this call, so concurrent calls never share it
+	st := &doState{}
 	reqCtx := &RequestContext{
 		Method:  req.Method,
 		Path:    req.URL.Path,
@@ -251,10 +253,9 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 		Query:   req.URL.Query(),
 		Client:  c,
 		Request: req,
+		state:   st,
 	}
 
-	// State of the attempts is local to this call, so concurrent calls never share it
-	st := &doState{}
 	terminal := c.attemptHandler(st, req, req.Header.Clone(), reqCtx.Headers)
 	chainErr := c.buildRequestChain(requestMiddleware, terminal)(reqCtx)
 
@@ -346,6 +347,7 @@ func decodeResult(body []byte, result any) error {
 // Each attempt resets it, so a result is never carried over from an earlier attempt.
 type doState struct {
 	attempts int
+	method   string // method of the latest attempt as sent
 	resp     *http.Response
 	body     []byte
 	apiErr   *APIError
@@ -388,6 +390,8 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 		}
 		attemptReq.Header = attemptHeader(r.Header, deletable, reqCtx.Headers)
 
+		st.method = attemptReq.Method
+
 		hc, track := c.attemptClient()
 		var origURL string
 		if attemptReq.URL != nil { // a middleware may have swapped in a request without one
@@ -423,6 +427,7 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 			st.apiErr = parseAPIError(resp.StatusCode, body)
 			st.lastErr = &attemptError{
 				apiErr:           st.apiErr,
+				status:           resp.StatusCode,
 				header:           resp.Header,
 				originalExchange: !track.redirected.Load() && resp.Request != nil && resp.Request.Response == nil,
 				method:           attemptReq.Method,

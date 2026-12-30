@@ -547,6 +547,88 @@ func TestNeverReachedServer(t *testing.T) {
 
 // Each condition of the write-429 provenance rule is pinned on its own: a
 // transport that forges provenance on one of the three still must not get a retry.
+// TestRetry_ReplacedErrorsNeverRepeatAWrite covers middleware that returns
+// something else than the error of the attempt: what was sent decides, not what
+// the middleware reports.
+func TestRetry_ReplacedErrorsNeverRepeatAWrite(t *testing.T) {
+	// sendAsPost sends a GET as a POST and restores the method before the retry middleware looks
+	sendAsPost := func(ctx *RequestContext, next RequestHandler) error {
+		ctx.Request.Method = http.MethodPost
+		defer func() { ctx.Request.Method = http.MethodGet }()
+		return next(ctx)
+	}
+	otherClient, err := NewClient(WithBaseURL("http://other.test"), WithClientID("id"), WithClientSecret("secret"),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+		})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherClient.ClearRequestMiddleware() // no token request: the API call itself must fail to dial
+
+	tests := []struct {
+		name       string
+		method     string
+		status     int
+		middleware func(ctx *RequestContext, next RequestHandler) error
+	}{
+		{"bare APIError after a 503, method restored", http.MethodGet, http.StatusServiceUnavailable,
+			func(ctx *RequestContext, next RequestHandler) error {
+				err := sendAsPost(ctx, next)
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					return apiErr
+				}
+				return err
+			}},
+		{"timeout after a 201, method restored", http.MethodGet, http.StatusCreated,
+			func(ctx *RequestContext, next RequestHandler) error {
+				if err := sendAsPost(ctx, next); err != nil {
+					return err
+				}
+				return errors.New("audit timeout")
+			}},
+		{"another client's dial error after a 201", http.MethodPost, http.StatusCreated,
+			func(ctx *RequestContext, next RequestHandler) error {
+				if err := next(ctx); err != nil {
+					return err
+				}
+				_, err := otherClient.Balance.Get(ctx.Context())
+				var transportErr *transportError
+				if !errors.As(err, &transportErr) || !neverReachedServer(transportErr) {
+					t.Errorf("test setup: expected a dial failure, got %v", err)
+				}
+				return err
+			}},
+		{"status changed from 503 to 429", http.MethodPost, http.StatusServiceUnavailable,
+			func(ctx *RequestContext, next RequestHandler) error {
+				err := next(ctx)
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					apiErr.StatusCode = http.StatusTooManyRequests
+				}
+				return err
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+			})
+			client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+				return func(ctx *RequestContext) error { return tt.middleware(ctx, next) }
+			})
+			if _, err := doRetryRequest(t, client, context.Background(), tt.method, nil, nil); err == nil {
+				t.Error("expected an error")
+			}
+			if hits.Load() != 1 {
+				t.Errorf("the write was sent %d times", hits.Load())
+			}
+		})
+	}
+}
+
 func TestRetry_WriteTooManyRequestsProvenance(t *testing.T) {
 	tooMany := func(request *http.Request) *http.Response {
 		return &http.Response{

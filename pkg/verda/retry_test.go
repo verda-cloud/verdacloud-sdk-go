@@ -1217,6 +1217,8 @@ func TestSentMethod(t *testing.T) {
 	}{
 		{"method recorded on a transport error wins", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}}, &transportError{method: "POST"}, "POST"},
 		{"method recorded on an attempt error wins", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}}, &attemptError{method: "PUT"}, "PUT"},
+		{"method recorded by the call wins over everything", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}, state: &doState{attempts: 1, method: "PATCH"}}, &attemptError{method: "PUT"}, "PATCH"},
+		{"a call that sent nothing uses the fallbacks", &RequestContext{Request: &http.Request{Method: "DELETE"}, state: &doState{}}, plain, "DELETE"},
 		{"plain error uses the request", &RequestContext{Method: "GET", Request: &http.Request{Method: "DELETE"}}, plain, "DELETE"},
 		{"plain error without a request uses the context method", &RequestContext{Method: "PATCH"}, plain, "PATCH"},
 		{"empty method is GET", &RequestContext{}, plain, "GET"},

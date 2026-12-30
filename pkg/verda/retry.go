@@ -192,15 +192,17 @@ func rewindBody(req *http.Request) (*onceCloser, error) {
 	return replay, nil
 }
 
-// sentMethod is the method the failed attempt was sent with, which a middleware
-// may have changed back after next returned. Plain errors that carry no method
-// (a handler in a unit test) fall back to the request's current method. An empty
-// method means GET.
+// sentMethod is the method the latest attempt was sent with, which a middleware
+// may have changed back after next returned. A context that Client.Do did not
+// build has no record of it: then the error's method counts, and for an error
+// without one the request's current method. An empty method means GET.
 func sentMethod(ctx *RequestContext, err error) string {
 	var method string
 	var transportErr *transportError
 	var attemptErr *attemptError
 	switch {
+	case ctx.state != nil && ctx.state.attempts > 0:
+		method = ctx.state.method
 	case errors.As(err, &transportErr):
 		method = transportErr.method
 	case errors.As(err, &attemptErr):
@@ -247,8 +249,17 @@ func retryDecision(ctx *RequestContext, err error) bool {
 		return shouldRetry(err)
 	}
 
+	if ctx.state != nil {
+		// Only this call's own failed attempt can prove that the write had no
+		// effect. A middleware may return anything else after a write that
+		// succeeded, for example the dial error of another client.
+		if ctx.state.lastErr == nil || !errors.Is(err, ctx.state.lastErr) {
+			return false
+		}
+		err = ctx.state.lastErr
+	}
 	if errors.As(err, &attemptErr) {
-		return attemptErr.apiErr.StatusCode == http.StatusTooManyRequests && attemptErr.originalExchange
+		return attemptErr.status == http.StatusTooManyRequests && attemptErr.originalExchange
 	}
 	if errors.As(err, &transportErr) {
 		return neverReachedServer(transportErr)
@@ -432,6 +443,7 @@ func (e *transportError) Unwrap() error { return e.err }
 // and carries the headers and provenance the retry middleware needs.
 type attemptError struct {
 	apiErr *APIError
+	status int // status the server sent; a middleware can change apiErr
 	header http.Header
 	// originalExchange is true when the response answers the request as sent:
 	// no redirect, and the transport tied the response to that request.
