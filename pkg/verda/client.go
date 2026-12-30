@@ -257,7 +257,7 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	}
 
 	terminal := c.attemptHandler(st, req, req.Header.Clone(), reqCtx.Headers)
-	chainErr := c.buildRequestChain(requestMiddleware, terminal)(reqCtx)
+	chainErr := c.buildRequestChain(st, requestMiddleware, terminal)(reqCtx)
 
 	if st.attempts == 0 {
 		if chainErr != nil {
@@ -276,21 +276,24 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	var aborted *retryAbortError
 	if errors.As(chainErr, &aborted) && st.isPlainOutcome(chainErr) {
 		// This call's retry middleware gave up (cancellation, body rewind failure): its error is the result
-		return nil, chainErr
+		return st.response(), chainErr
 	}
 	if !st.isPlainOutcome(chainErr) {
 		if st.resp == nil {
 			return nil, fmt.Errorf("request middleware failed: %w", chainErr)
 		}
 		// The server answered before the middleware failed, so a write may have
-		// taken effect: report the answer together with the error.
+		// taken effect: report the answer together with the error, and keep the
+		// *APIError of a non-2xx answer for errors.As.
 		err := fmt.Errorf("request middleware failed after the server answered %d: %w", st.resp.StatusCode, chainErr)
-		if st.lastErr == nil {
-			if decodeErr := decodeResult(st.body, result); decodeErr != nil {
-				err = errors.Join(err, decodeErr)
-			}
+		answerErr := st.lastErr
+		if answerErr == nil {
+			answerErr = decodeResult(st.body, result)
 		}
-		return &Response{Response: st.resp}, err
+		if answerErr != nil {
+			err = errors.Join(err, answerErr)
+		}
+		return st.response(), err
 	}
 
 	// The last attempt got no response: there is nothing to parse
@@ -298,7 +301,7 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 		return nil, st.lastErr
 	}
 
-	wrappedResp := &Response{Response: st.resp}
+	wrappedResp := st.response()
 	if st.readErr != nil {
 		return wrappedResp, st.readErr
 	}
@@ -348,6 +351,10 @@ func decodeResult(body []byte, result any) error {
 type doState struct {
 	attempts int
 	method   string // method of the latest attempt as sent
+	// writeMayHaveActed is true once any attempt was a write that the server may
+	// have carried out. A middleware can send more than one request, so a later
+	// attempt that is harmless must not hide it.
+	writeMayHaveActed bool
 	// sensitive is true once an attempt was sent to a sensitive path or a redirect
 	// led to one: error text of this call must stay out of logs, whatever path and
 	// error the middleware chain shows afterwards.
@@ -364,7 +371,21 @@ type doState struct {
 // opposed to an error a middleware produced on its own. A middleware that
 // wraps next's error does not change the result: Do reports the response.
 func (st *doState) isPlainOutcome(chainErr error) bool {
-	return chainErr == nil || (st.lastErr != nil && errors.Is(chainErr, st.lastErr))
+	return chainErr == nil || st.owns(chainErr)
+}
+
+// owns reports whether err is, or wraps, the error of the latest attempt or the
+// *APIError in it.
+func (st *doState) owns(err error) bool {
+	return (st.lastErr != nil && errors.Is(err, st.lastErr)) || (st.apiErr != nil && errors.Is(err, st.apiErr))
+}
+
+// response is the response of the latest attempt, or nil when there is none.
+func (st *doState) response() *Response {
+	if st.resp == nil {
+		return nil
+	}
+	return &Response{Response: st.resp}
 }
 
 // attemptHandler returns the terminal handler of the request chain: one real HTTP round trip.
@@ -382,12 +403,15 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 			r = orig
 		}
 
-		// Count written requests: zero writes on a failed attempt means the server saw nothing
+		// Count writes: zero on a failed attempt means the server saw nothing. The
+		// headers count too, because a server can answer before the body is written.
 		var writes atomic.Int32
 		trace := &httptrace.ClientTrace{
+			WroteHeaders: func() { writes.Add(1) },
 			WroteRequest: func(httptrace.WroteRequestInfo) { writes.Add(1) },
 		}
 		attemptReq := r.Clone(httptrace.WithClientTrace(r.Context(), trace))
+		attemptReq.Trailer = r.Trailer // the caller may fill it while the body is read
 		deletable := initialHeader
 		if !sameHeaderMap(reqCtx.Headers, chainHeader) {
 			deletable = nil
@@ -395,6 +419,11 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 		attemptReq.Header = attemptHeader(r.Header, deletable, reqCtx.Headers)
 
 		st.method = attemptReq.Method
+		defer func() {
+			if !isReadMethod(st.method) && !hadNoEffect(st.lastErr) {
+				st.writeMayHaveActed = true
+			}
+		}()
 
 		hc, track := c.attemptClient()
 		var origURL string
@@ -407,9 +436,8 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 		failed := func(err error) *transportError {
 			st.sensitive = st.sensitive || isSensitiveURLError(err)
 			return &transportError{
-				err: err, writes: writes.Load(), redirected: track.redirected.Load(), redirectDenied: track.denied(err),
-				origURL: origURL, method: attemptReq.Method,
-				sensitive: st.sensitive,
+				err: err, writes: writes.Load(), redirected: track.redirected.Load(), redirectDenied: track.denied.Load(),
+				origURL: origURL,
 			}
 		}
 		if err != nil {
@@ -434,11 +462,8 @@ func (c *Client) attemptHandler(st *doState, orig *http.Request, initialHeader, 
 			st.apiErr = parseAPIError(resp.StatusCode, body)
 			st.lastErr = &attemptError{
 				apiErr:           st.apiErr,
-				status:           resp.StatusCode,
 				header:           resp.Header,
 				originalExchange: !track.redirected.Load() && resp.Request != nil && resp.Request.Response == nil,
-				method:           attemptReq.Method,
-				sensitive:        st.sensitive,
 			}
 			return st.lastErr
 		}
@@ -464,6 +489,7 @@ func attemptHeader(onRequest, deletable, fromContext http.Header) http.Header {
 }
 
 // setHeaders copies src into dst under canonical names, replacing what dst has.
+// A name without values removes the header.
 // When src spells one name in several ways, the canonical spelling is applied
 // first and the others follow in sorted order, so the result does not depend on
 // map order and a value written past Header.Set wins.
@@ -471,9 +497,14 @@ func setHeaders(dst, src http.Header) {
 	for _, nonCanonical := range []bool{false, true} {
 		for _, name := range slices.Sorted(maps.Keys(src)) {
 			canonical := http.CanonicalHeaderKey(name)
-			if (name != canonical) == nonCanonical {
-				dst[canonical] = append([]string(nil), src[name]...)
+			if (name != canonical) != nonCanonical {
+				continue
 			}
+			if len(src[name]) == 0 {
+				delete(dst, canonical)
+				continue
+			}
+			dst[canonical] = append([]string(nil), src[name]...)
 		}
 	}
 }
@@ -507,19 +538,25 @@ func (c *Client) attemptClient() (*http.Client, *redirectTracker) {
 			err = fmt.Errorf("stopped after %d redirects", defaultMaxRedirects)
 		}
 		if err != nil && err != http.ErrUseLastResponse { //nolint:errorlint // net/http compares with ==, so a wrapped sentinel is an error
-			track.policyErr.Store(&err)
+			track.denied.Store(true)
 		}
 		return err
 	}
 	return &hc, track
 }
 
-func (c *Client) buildRequestChain(requestMiddleware []RequestMiddleware, terminal RequestHandler) RequestHandler {
+// buildRequestChain wraps terminal in the middleware. Every middleware gets a
+// context that carries st, also when an outer one passed on a context of its own.
+func (c *Client) buildRequestChain(st *doState, requestMiddleware []RequestMiddleware, terminal RequestHandler) RequestHandler {
 	handler := terminal
 
 	// Reverse order so last middleware wraps first
 	for i := len(requestMiddleware) - 1; i >= 0; i-- {
-		handler = requestMiddleware[i](handler)
+		wrapped := requestMiddleware[i](handler)
+		handler = func(ctx *RequestContext) error {
+			ctx.state = st
+			return wrapped(ctx)
+		}
 	}
 
 	return handler

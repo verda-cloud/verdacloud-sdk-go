@@ -90,6 +90,38 @@ func TestRetry_EarlyAnswerBeforeBodyIsRead(t *testing.T) {
 	}
 }
 
+// The server redirects before it has the whole body, and reopening the body for
+// the redirect fails with a dial error: the server did see the request.
+func TestRetry_EarlyRedirectIsNotAFailedDial(t *testing.T) {
+	const size = 1 << 20
+	client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", retryTestPath)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	// Slow enough that the answer always comes first
+	body := func() io.ReadCloser {
+		return io.NopCloser(&largeSlowBody{remaining: size, delay: 20 * time.Millisecond})
+	}
+	req, err := client.NewRequest(context.Background(), http.MethodPost, retryTestPath, body())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = size
+	var opened atomic.Int32
+	req.GetBody = func() (io.ReadCloser, error) {
+		if opened.Add(1)%2 == 1 { // the redirect opens it first, then a retry would
+			return nil, &net.OpError{Op: "dial", Err: errors.New("body storage unreachable")}
+		}
+		return body(), nil
+	}
+	if _, err := client.Do(req, nil); err == nil {
+		t.Error("expected an error")
+	}
+	if hits.Load() != 1 {
+		t.Errorf("the write was sent %d times", hits.Load())
+	}
+}
+
 func TestRetry_WritesAreNotRetriedOnServerErrors(t *testing.T) {
 	for _, tc := range []struct {
 		method string
@@ -467,6 +499,7 @@ func TestRetry_CallerTraceStillFires(t *testing.T) {
 		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Add(1) },
 	}
 	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{}`) })
+	client.ClearRequestMiddleware() // no token request, which would fire the trace too
 	ctx := httptrace.WithClientTrace(context.Background(), trace)
 	if _, err := doRetryRequest(t, client, ctx, http.MethodGet, nil, nil); err != nil {
 		t.Fatal(err)
@@ -545,8 +578,6 @@ func TestNeverReachedServer(t *testing.T) {
 	}
 }
 
-// Each condition of the write-429 provenance rule is pinned on its own: a
-// transport that forges provenance on one of the three still must not get a retry.
 // TestRetry_ReplacedErrorsNeverRepeatAWrite covers middleware that returns
 // something else than the error of the attempt: what was sent decides, not what
 // the middleware reports.
@@ -629,6 +660,85 @@ func TestRetry_ReplacedErrorsNeverRepeatAWrite(t *testing.T) {
 	}
 }
 
+// TestRetry_MiddlewareCallingNextTwiceNeverRepeatsAWrite covers a middleware
+// inside the retry middleware that sends more than one request per pass: a
+// harmless last attempt says nothing about the write before it.
+func TestRetry_MiddlewareCallingNextTwiceNeverRepeatsAWrite(t *testing.T) {
+	t.Run("a write that succeeded, then a read that failed", func(t *testing.T) {
+		var posts atomic.Int32
+		client, _ := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				posts.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+			return func(ctx *RequestContext) error {
+				if err := next(ctx); err != nil {
+					return err
+				}
+				ctx.Request.Method = http.MethodGet // check what was created
+				defer func() { ctx.Request.Method = http.MethodPost }()
+				return next(ctx)
+			}
+		})
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, nil, nil); err == nil {
+			t.Error("expected an error")
+		}
+		if posts.Load() != 1 {
+			t.Errorf("the write was sent %d times", posts.Load())
+		}
+	})
+
+	t.Run("a write that failed late, then a dial error", func(t *testing.T) {
+		var calls atomic.Int32
+		client, _ := newRetryClient(t, 2, func(int, http.ResponseWriter, *http.Request) {},
+			WithHTTPClient(&http.Client{Transport: failingRT(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Request: r, Header: http.Header{}, Body: http.NoBody}, nil
+				}
+				return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+			})}))
+		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+			return func(ctx *RequestContext) error {
+				if err := next(ctx); err == nil {
+					return nil
+				}
+				return next(ctx) // the middleware's own retry
+			}
+		})
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, nil, nil); err == nil {
+			t.Error("expected an error")
+		}
+		if calls.Load() != 2 {
+			t.Errorf("expected only the middleware's own 2 sends, got %d", calls.Load())
+		}
+	})
+
+	t.Run("an outer middleware that builds its own context", func(t *testing.T) {
+		client, hits := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+		})
+		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+			return func(ctx *RequestContext) error {
+				return next(&RequestContext{Method: ctx.Method, Path: ctx.Path, Headers: ctx.Headers, Query: ctx.Query, Request: ctx.Request, Client: ctx.Client})
+			}
+		})
+		client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(2, time.Millisecond, nil))
+		client.AddRequestMiddleware(failAfterNext(&transportError{err: &url.Error{Op: "Post", URL: "u", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}, origURL: "u"}))
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, nil, nil); err == nil {
+			t.Error("expected an error")
+		}
+		if hits.Load() != 1 {
+			t.Errorf("the write was sent %d times", hits.Load())
+		}
+	})
+}
+
+// Each condition of the write-429 provenance rule is pinned on its own: a
+// transport that forges provenance on one of the three still must not get a retry.
 func TestRetry_WriteTooManyRequestsProvenance(t *testing.T) {
 	tooMany := func(request *http.Request) *http.Response {
 		return &http.Response{

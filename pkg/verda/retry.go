@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -67,9 +68,10 @@ const jitterPercent = 0.5
 //
 // Retrying stops when the request's context is done. A request with a body is
 // retried only if http.Request.GetBody is set, which NewRequest does for
-// *bytes.Buffer, *bytes.Reader and *strings.Reader bodies. A middleware that
-// transforms the body must update GetBody and ContentLength, or retries resend
-// the original bytes. The chain wraps the real HTTP call, so the code any
+// *bytes.Buffer, *bytes.Reader and *strings.Reader bodies. Every attempt starts
+// from the request as this middleware received it, and middleware after this one
+// runs again on it. A middleware before this one that transforms the body must
+// update GetBody and ContentLength, or retries resend the original bytes. The chain wraps the real HTTP call, so the code any
 // middleware runs after next() now runs after the response comes back, not
 // before the request is sent.
 //
@@ -91,6 +93,7 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 		return func(ctx *RequestContext) error {
 			var lastErr error
 			callerCtx := ctx.Context()
+			restore := snapshotRequest(ctx)
 
 			for attempt := 0; attempt <= maxRetries; attempt++ {
 				var replay *onceCloser
@@ -99,6 +102,7 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 					if callerCtx.Err() != nil {
 						return canceledError(attempt, callerCtx.Err(), lastErr)
 					}
+					restore()
 					if !canRewindBody(ctx.Request) {
 						logger.Debug("Request %s %s cannot be retried: body is not replayable", ctx.Method, ctx.Path)
 						return lastErr
@@ -128,7 +132,7 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 				if replay != nil {
 					// No-op when the transport already closed it; frees it when a middleware short-circuited
 					if err := replay.Close(); err != nil {
-						logger.Debug("Request %s %s: closing replay body failed: %s", ctx.Method, ctx.Path, loggableError(isSensitiveRequest(ctx) || isSensitiveError(err), err))
+						logger.Debug("Request %s %s: closing replay body failed: %s", ctx.Method, ctx.Path, loggableError(isSensitiveRequest(ctx), err))
 					}
 				}
 				if lastErr == nil {
@@ -136,7 +140,7 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 				}
 
 				if !retryDecision(ctx, lastErr) {
-					logger.Debug("Request %s %s failed with non-retryable error: %s", ctx.Method, ctx.Path, loggableError(isSensitiveRequest(ctx) || isSensitiveError(lastErr), lastErr))
+					logger.Debug("Request %s %s failed with non-retryable error: %s", ctx.Method, ctx.Path, loggableError(isSensitiveRequest(ctx), lastErr))
 					return lastErr
 				}
 			}
@@ -155,6 +159,34 @@ func retryDelay(initialDelay time.Duration, attempt int, jitter float64, retryAf
 	backoff := float64(initialDelay) * math.Pow(2, float64(attempt-1))
 	backoff = math.Min(backoff, float64(maxRetryDelay)/(1+jitterPercent))
 	return min(max(time.Duration(backoff*(1+jitter)), retryAfter), maxRetryDelay)
+}
+
+// snapshotRequest remembers the request and headers in ctx, and returns a function
+// that puts them back. Middleware after the retry middleware runs again for every
+// attempt: without this it would, for example, compress a compressed body.
+func snapshotRequest(ctx *RequestContext) (restore func()) {
+	base, headers := *ctx, ctx.Headers.Clone()
+	var request *http.Request
+	if ctx.Request != nil {
+		request = cloneRequest(ctx.Request)
+	}
+	return func() {
+		*ctx = base
+		// Same map as before: a replaced one would no longer show deleted headers
+		clear(ctx.Headers)
+		maps.Copy(ctx.Headers, headers.Clone())
+		if request != nil {
+			*ctx.Request = *cloneRequest(request)
+		}
+	}
+}
+
+// cloneRequest copies req, but shares its trailer, which the caller may fill
+// while the body is read.
+func cloneRequest(req *http.Request) *http.Request {
+	clone := req.Clone(req.Context())
+	clone.Trailer = req.Trailer
+	return clone
 }
 
 // onceCloser makes Close idempotent: only the first call reaches the wrapped body.
@@ -193,20 +225,13 @@ func rewindBody(req *http.Request) (*onceCloser, error) {
 }
 
 // sentMethod is the method the latest attempt was sent with, which a middleware
-// may have changed back after next returned. A context that Client.Do did not
-// build has no record of it: then the error's method counts, and for an error
-// without one the request's current method. An empty method means GET.
-func sentMethod(ctx *RequestContext, err error) string {
+// may have changed back after next returned. Before anything was sent it is the
+// request's current method. An empty method means GET.
+func sentMethod(ctx *RequestContext) string {
 	var method string
-	var transportErr *transportError
-	var attemptErr *attemptError
 	switch {
 	case ctx.state != nil && ctx.state.attempts > 0:
 		method = ctx.state.method
-	case errors.As(err, &transportErr):
-		method = transportErr.method
-	case errors.As(err, &attemptErr):
-		method = attemptErr.method
 	case ctx.Request != nil:
 		method = ctx.Request.Method
 	default:
@@ -218,8 +243,9 @@ func sentMethod(ctx *RequestContext, err error) string {
 	return method
 }
 
+// isReadMethod reports whether a request can be repeated freely. An empty method means GET.
 func isReadMethod(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	return method == "" || method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
 // retryDecision reports whether the failed attempt may be sent again.
@@ -227,7 +253,6 @@ func isReadMethod(method string) bool {
 // request provably never took effect on the server.
 func retryDecision(ctx *RequestContext, err error) bool {
 	var transportErr *transportError
-	var attemptErr *attemptError
 	var exhausted *retryExhaustedError
 	var aborted *retryAbortError
 
@@ -236,35 +261,34 @@ func retryDecision(ctx *RequestContext, err error) bool {
 		return false
 	}
 
-	if isReadMethod(sentMethod(ctx, err)) {
-		if errors.As(err, &transportErr) {
-			return !transportErr.redirectDenied
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			return apiErr.StatusCode == http.StatusRequestTimeout ||
-				apiErr.StatusCode == http.StatusTooManyRequests ||
-				apiErr.StatusCode >= http.StatusInternalServerError
-		}
-		return shouldRetry(err)
-	}
-
-	if ctx.state != nil {
-		// Only this call's own failed attempt can prove that the write had no
-		// effect. A middleware may return anything else after a write that
-		// succeeded, for example the dial error of another client.
-		if ctx.state.lastErr == nil || !errors.Is(err, ctx.state.lastErr) {
+	if st := ctx.state; st != nil && st.attempts > 0 {
+		// Only this call's own failed attempt is a reason to repeat it. A
+		// middleware may return anything else after a request that succeeded,
+		// for example the dial error of another client.
+		if st.writeMayHaveActed || !st.owns(err) {
 			return false
 		}
-		err = ctx.state.lastErr
+		err = st.lastErr
 	}
-	if errors.As(err, &attemptErr) {
-		return attemptErr.status == http.StatusTooManyRequests && attemptErr.originalExchange
+
+	if !isReadMethod(sentMethod(ctx)) {
+		return hadNoEffect(err)
 	}
 	if errors.As(err, &transportErr) {
-		return neverReachedServer(transportErr)
+		return !transportErr.redirectDenied
 	}
-	return false
+	return shouldRetry(err)
+}
+
+// hadNoEffect reports whether a failed attempt provably changed nothing on the
+// server: a 429 that answers the request as sent, or a request that never got there.
+func hadNoEffect(err error) bool {
+	var attemptErr *attemptError
+	if errors.As(err, &attemptErr) {
+		return attemptErr.apiErr.StatusCode == http.StatusTooManyRequests && attemptErr.originalExchange
+	}
+	var transportErr *transportError
+	return errors.As(err, &transportErr) && neverReachedServer(transportErr)
 }
 
 // neverReachedServer reports whether a failed attempt provably sent nothing:
@@ -342,7 +366,8 @@ func canceledError(attempts int, ctxErr, lastErr error) error {
 }
 
 // retryExhaustedError is returned by the retry middleware when every attempt failed.
-// Client.Do recognizes it and returns the last attempt's own error.
+// Client.Do returns the last attempt's own error in its place, and an outer retry
+// middleware does not retry it.
 type retryExhaustedError struct {
 	last    error
 	retries int
@@ -353,7 +378,8 @@ func (e *retryExhaustedError) Error() string {
 }
 func (e *retryExhaustedError) Unwrap() error { return e.last }
 
-// shouldRetry decides if we should retry based on status code - never retry auth/client errors
+// shouldRetry reports whether a failed read is worth repeating: by its status,
+// or by its text for an error that carries none.
 func shouldRetry(err error) bool {
 	if err == nil {
 		return false
@@ -361,29 +387,9 @@ func shouldRetry(err error) bool {
 
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		statusCode := apiErr.StatusCode
-
-		switch statusCode {
-		case http.StatusInternalServerError,
-			http.StatusBadGateway,
-			http.StatusServiceUnavailable,
-			http.StatusGatewayTimeout,
-			http.StatusTooManyRequests,
-			http.StatusRequestTimeout:
-			return true
-		case http.StatusBadRequest,
-			http.StatusUnauthorized,
-			http.StatusForbidden,
-			http.StatusNotFound:
-			return false
-		default:
-			if statusCode >= 500 && statusCode < 600 {
-				return true
-			}
-			if statusCode >= 400 && statusCode < 500 {
-				return false
-			}
-		}
+		return apiErr.StatusCode == http.StatusRequestTimeout ||
+			apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode >= http.StatusInternalServerError
 	}
 
 	errStr := strings.ToLower(err.Error())
@@ -422,18 +428,13 @@ func shouldRetry(err error) bool {
 // the retry middleware can tell whether the request may have reached the server.
 type transportError struct {
 	err        error
-	writes     int32 // WroteRequest events across all hops
+	writes     int32 // WroteHeaders and WroteRequest events across all hops
 	redirected bool  // a redirect was followed or considered
 	// redirectDenied is true when the redirect policy refused to follow a
 	// redirect (Go's 10-hop limit or the caller's CheckRedirect): repeating the
 	// request would hit the same policy.
 	redirectDenied bool
-	// sensitive is true when the request as sent, or where a redirect led, is a
-	// sensitive path: the error text must stay out of logs, whatever path the
-	// middleware chain saw.
-	sensitive bool
-	origURL   string // URL of the request as sent
-	method    string // method of the request as sent
+	origURL        string // URL of the request as sent
 }
 
 func (e *transportError) Error() string { return fmt.Sprintf("request failed: %v", e.err) }
@@ -443,13 +444,10 @@ func (e *transportError) Unwrap() error { return e.err }
 // and carries the headers and provenance the retry middleware needs.
 type attemptError struct {
 	apiErr *APIError
-	status int // status the server sent; a middleware can change apiErr
 	header http.Header
 	// originalExchange is true when the response answers the request as sent:
 	// no redirect, and the transport tied the response to that request.
 	originalExchange bool
-	method           string // method of the request as sent
-	sensitive        bool   // see transportError.sensitive
 }
 
 func (e *attemptError) Error() string { return e.apiErr.Error() }
@@ -458,11 +456,5 @@ func (e *attemptError) Unwrap() error { return e.apiErr }
 // redirectTracker records what the redirect policy of one attempt did.
 type redirectTracker struct {
 	redirected atomic.Bool
-	policyErr  atomic.Pointer[error]
-}
-
-// denied reports whether err is the error the redirect policy returned.
-func (t *redirectTracker) denied(err error) bool {
-	policyErr := t.policyErr.Load()
-	return policyErr != nil && errors.Is(err, *policyErr)
+	denied     atomic.Bool // the policy refused a redirect, which fails the attempt
 }

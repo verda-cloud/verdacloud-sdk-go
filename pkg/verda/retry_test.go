@@ -151,7 +151,11 @@ func TestDo_WithoutRetryMiddleware(t *testing.T) {
 }
 
 func TestDo_ResponseMiddlewareRunsOnce(t *testing.T) {
-	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
+	client, hits := newRetryClient(t, 2, func(hit int, w http.ResponseWriter, _ *http.Request) {
+		if hit == 1 {
+			writeAPIError(w, http.StatusTooManyRequests, "busy")
+			return
+		}
 		writeAPIError(w, http.StatusBadRequest, "nope")
 	})
 	var runs atomic.Int32
@@ -162,8 +166,8 @@ func TestDo_ResponseMiddlewareRunsOnce(t *testing.T) {
 		}
 	})
 	_, _ = doRetryRequest(t, client, context.Background(), http.MethodPost, []byte(`{}`), nil) //nolint:errcheck // error asserted elsewhere
-	if got := runs.Load(); got != 1 {
-		t.Errorf("expected response middleware once, got %d", got)
+	if got := runs.Load(); got != 1 || hits.Load() != 2 {
+		t.Errorf("expected response middleware once over 2 attempts, got %d over %d", got, hits.Load())
 	}
 }
 
@@ -227,11 +231,12 @@ func TestDo_MiddlewareFailureAfterSendKeepsTheResponse(t *testing.T) {
 		err        error
 		wantName   string
 		wantErrors []string
+		wantAPIErr bool
 	}{
-		{"created", http.StatusCreated, `{"name":"new"}`, boom, "new", []string{"after the server answered 201", "audit failed"}},
-		{"created with malformed JSON", http.StatusCreated, `{"name":`, boom, "", []string{"after the server answered 201", "audit failed", "failed to unmarshal response"}},
-		{"API error replaced by the middleware", http.StatusConflict, `{"message":"exists"}`, boom, "", []string{"after the server answered 409", "audit failed"}},
-		{"another client's canceled retry", http.StatusCreated, `{"name":"new"}`, &retryAbortError{err: boom}, "new", []string{"after the server answered 201", "audit failed"}},
+		{"created", http.StatusCreated, `{"name":"new"}`, boom, "new", []string{"after the server answered 201", "audit failed"}, false},
+		{"created with malformed JSON", http.StatusCreated, `{"name":`, boom, "", []string{"after the server answered 201", "audit failed", "failed to unmarshal response"}, false},
+		{"API error replaced by the middleware", http.StatusConflict, `{"message":"exists"}`, boom, "", []string{"after the server answered 409", "audit failed", "exists"}, true},
+		{"another client's canceled retry", http.StatusCreated, `{"name":"new"}`, &retryAbortError{err: boom}, "new", []string{"after the server answered 201", "audit failed"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -255,6 +260,10 @@ func TestDo_MiddlewareFailureAfterSendKeepsTheResponse(t *testing.T) {
 			}
 			if out.Name != tt.wantName {
 				t.Errorf("result name = %q, want %q", out.Name, tt.wantName)
+			}
+			var apiErr *APIError
+			if got := errors.As(err, &apiErr); got != tt.wantAPIErr {
+				t.Errorf("errors.As(err, *APIError) = %v, want %v", got, tt.wantAPIErr)
 			}
 			if hits.Load() != 1 {
 				t.Errorf("expected 1 request, got %d", hits.Load())
@@ -1120,6 +1129,138 @@ func TestDo_HeadersOfTheChainStayOnTheCallersRequest(t *testing.T) {
 	}
 }
 
+// An empty Idempotency-Key entry makes net/http replay a POST by itself, so a
+// name without values must not stay in the header.
+func TestAttemptHeader_EmptyValueListRemovesTheHeader(t *testing.T) {
+	header := attemptHeader(http.Header{"Idempotency-Key": {"id"}}, nil, http.Header{"Idempotency-Key": {}})
+	if values, ok := header["Idempotency-Key"]; ok {
+		t.Errorf("expected no entry, got %q", values)
+	}
+}
+
+func TestDo_BareAPIErrorFromAMiddlewareKeepsTheResult(t *testing.T) {
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusNotFound, "missing")
+	})
+	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			err := next(ctx)
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				return apiErr
+			}
+			return err
+		}
+	})
+	var runs atomic.Int32
+	client.AddResponseMiddleware(func(next ResponseHandler) ResponseHandler {
+		return func(ctx *ResponseContext) error { runs.Add(1); return next(ctx) }
+	})
+	_, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil)
+	if apiErr, ok := err.(*APIError); !ok || apiErr.StatusCode != http.StatusNotFound { //nolint:errorlint // raw error expected
+		t.Errorf("expected the raw *APIError, got %T: %v", err, err)
+	}
+	if runs.Load() != 1 {
+		t.Errorf("response middleware ran %d times", runs.Load())
+	}
+}
+
+func TestDo_TrailerFilledWhileTheBodyIsReadIsSent(t *testing.T) {
+	var got string
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) //nolint:errcheck // the trailer is asserted
+		got = r.Trailer.Get("X-Checksum")
+		_, _ = fmt.Fprint(w, `{}`)
+	})
+	trailer := http.Header{"X-Checksum": nil}
+	body := io.MultiReader(strings.NewReader("data"), readerFunc(func([]byte) (int, error) {
+		trailer.Set("X-Checksum", "sum")
+		return 0, io.EOF
+	}))
+	req, err := client.NewRequest(context.Background(), http.MethodPost, retryTestPath, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Trailer = trailer
+	if _, err := client.Do(req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got != "sum" {
+		t.Errorf("trailer = %q, want sum", got)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// TestRetry_EveryAttemptStartsFromTheSameRequest covers middleware added after
+// the retry middleware: it runs again for each attempt and must not see its own changes.
+func TestRetry_EveryAttemptStartsFromTheSameRequest(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	client, _ := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		seen = append(seen, fmt.Sprintf("%s %s %q %q", r.URL.RawQuery, data, r.Header.Values("X-Tag"), r.Header.Values("X-Direct")))
+		mu.Unlock()
+		writeAPIError(w, http.StatusTooManyRequests, "busy")
+	})
+	client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			data, err := io.ReadAll(ctx.Request.Body)
+			if err != nil {
+				return err
+			}
+			wrapped := "<" + string(data) + ">"
+			ctx.Request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(wrapped)), nil }
+			ctx.Request.Body, _ = ctx.Request.GetBody() //nolint:errcheck // cannot fail
+			ctx.Request.ContentLength = int64(len(wrapped))
+			ctx.Request.URL.RawQuery += "q"
+			ctx.Request.Header.Add("X-Direct", "1")
+			ctx.Headers.Add("X-Tag", "1")
+			return next(ctx)
+		}
+	})
+	if _, err := doRetryRequest(t, client, context.Background(), http.MethodPost, []byte("x"), nil); err == nil {
+		t.Fatal("expected an error")
+	}
+	want := `q <x> ["1"] ["1"]`
+	if !slices.Equal(seen, []string{want, want, want}) {
+		t.Errorf("attempts differ:\n%s", strings.Join(seen, "\n"))
+	}
+}
+
+func TestRetry_ReadIsNotRepeatedForAMiddlewaresOwnError(t *testing.T) {
+	client, hits := newRetryClient(t, 2, func(_ int, w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{}`) })
+	client.AddRequestMiddleware(failAfterNext(&APIError{StatusCode: http.StatusServiceUnavailable, Message: "audit service down"}))
+	if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err == nil {
+		t.Error("expected the middleware's error")
+	}
+	if hits.Load() != 1 {
+		t.Errorf("a read that succeeded was sent %d times", hits.Load())
+	}
+}
+
+func TestRetry_CanceledBackoffKeepsTheLastResponse(t *testing.T) {
+	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusServiceUnavailable, "busy")
+	})
+	client.AddRequestMiddleware(ExponentialBackoffRetryMiddleware(1, 10*time.Second, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	resp, err := doRetryRequest(t, client, ctx, http.MethodGet, nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the deadline, got %v", err)
+	}
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("expected the 503 response, got %v", resp)
+	}
+}
+
 func TestRetry_StackedMiddlewaresReportCancellationOnce(t *testing.T) {
 	client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "busy")
@@ -1201,6 +1342,81 @@ func TestRetry_RedactionUsesTheRequestThatWasSent(t *testing.T) {
 		}
 	})
 
+	t.Run("the transport does not say which request it answers", func(t *testing.T) {
+		logger := &syncLogger{}
+		client, _ := newRetryClient(t, 0, func(int, http.ResponseWriter, *http.Request) {}, WithLogger(logger))
+		client.AddRequestMiddleware(func(next RequestHandler) RequestHandler {
+			return func(ctx *RequestContext) error {
+				original := ctx.Request.URL
+				ctx.Request.URL = mustParseURL(t, "http://api.test"+sensitivePath)
+				defer func() { ctx.Request.URL = original }()
+				return next(ctx)
+			}
+		})
+		client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != sensitivePath {
+				return http.DefaultTransport.RoundTrip(r)
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(secret))}, nil
+		})}
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err == nil {
+			t.Fatal("expected an error")
+		}
+		if logs := logger.text(); strings.Contains(logs, secret) {
+			t.Errorf("secret leaked into logs:\n%s", logs)
+		}
+	})
+
+	t.Run("a redirect to a sensitive path fails in the transport", func(t *testing.T) {
+		logger := &syncLogger{}
+		client, _ := newRetryClient(t, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, sensitivePath, http.StatusSeeOther)
+		}, WithLogger(logger))
+		client.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == sensitivePath {
+				return nil, errors.New(secret)
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})}
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err == nil {
+			t.Fatal("expected an error")
+		}
+		if logs := logger.text(); strings.Contains(logs, secret) {
+			t.Errorf("secret leaked into logs:\n%s", logs)
+		}
+	})
+
+	t.Run("a token error behind an outer logger", func(t *testing.T) {
+		logger := &syncLogger{}
+		client, _ := newRetryClientAt(t, "/oauth2/token", 0, func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, secret)
+		})
+		client.SetRequestMiddleware([]RequestMiddleware{LoggingMiddleware(logger), AuthenticationMiddleware()})
+		if _, err := doRetryRequest(t, client, context.Background(), http.MethodGet, nil, nil); err == nil {
+			t.Fatal("expected an error")
+		}
+		if logs := logger.text(); strings.Contains(logs, secret) || !strings.Contains(logs, "status 400") {
+			t.Errorf("expected only the status in the logs:\n%s", logs)
+		}
+	})
+
+	t.Run("a response middleware clears the error", func(t *testing.T) {
+		logger := &syncLogger{}
+		handler := DebugResponseLoggingMiddleware(logger)(func(*ResponseContext) error { return nil })
+		err := handler(&ResponseContext{
+			Request:    &RequestContext{Method: http.MethodGet, Path: "/secrets"},
+			StatusCode: http.StatusNotFound,
+			Body:       []byte(`{"message":"` + secret + `"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if logs := logger.text(); strings.Contains(logs, secret) {
+			t.Errorf("secret leaked into logs:\n%s", logs)
+		}
+	})
+
 	t.Run("a redirect leads to a sensitive path", func(t *testing.T) {
 		logger := &syncLogger{}
 		client, _ := newRetryClientAt(t, retryTestPath, 0, func(_ int, w http.ResponseWriter, r *http.Request) {
@@ -1255,25 +1471,20 @@ func TestRetry_ReplayBodyIsClosedOnceWhenTheTransportClosesIt(t *testing.T) {
 }
 
 func TestSentMethod(t *testing.T) {
-	plain := errors.New("plain")
 	tests := []struct {
 		name string
 		ctx  *RequestContext
-		err  error
 		want string
 	}{
-		{"method recorded on a transport error wins", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}}, &transportError{method: "POST"}, "POST"},
-		{"method recorded on an attempt error wins", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}}, &attemptError{method: "PUT"}, "PUT"},
-		{"method recorded by the call wins over everything", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}, state: &doState{attempts: 1, method: "PATCH"}}, &attemptError{method: "PUT"}, "PATCH"},
-		{"a call that sent nothing uses the fallbacks", &RequestContext{Request: &http.Request{Method: "DELETE"}, state: &doState{}}, plain, "DELETE"},
-		{"plain error uses the request", &RequestContext{Method: "GET", Request: &http.Request{Method: "DELETE"}}, plain, "DELETE"},
-		{"plain error without a request uses the context method", &RequestContext{Method: "PATCH"}, plain, "PATCH"},
-		{"empty method is GET", &RequestContext{}, plain, "GET"},
-		{"empty recorded method is GET", &RequestContext{}, &transportError{}, "GET"},
+		{"method recorded by the call wins", &RequestContext{Method: "GET", Request: &http.Request{Method: "GET"}, state: &doState{attempts: 1, method: "PATCH"}}, "PATCH"},
+		{"empty recorded method is GET", &RequestContext{Method: "POST", state: &doState{attempts: 1}}, "GET"},
+		{"a call that sent nothing uses the request", &RequestContext{Method: "GET", Request: &http.Request{Method: "DELETE"}, state: &doState{}}, "DELETE"},
+		{"without a request the context method counts", &RequestContext{Method: "PATCH"}, "PATCH"},
+		{"empty method is GET", &RequestContext{}, "GET"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := sentMethod(tt.ctx, tt.err); got != tt.want {
+			if got := sentMethod(tt.ctx); got != tt.want {
 				t.Errorf("sentMethod() = %q, want %q", got, tt.want)
 			}
 		})

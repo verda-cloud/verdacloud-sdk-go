@@ -72,6 +72,10 @@ func AuthenticationMiddleware() RequestMiddleware {
 		return func(ctx *RequestContext) error {
 			bearerToken, err := ctx.Client.Auth.GetBearerTokenContext(ctx.Context())
 			if err != nil {
+				var apiErr *APIError
+				if ctx.state != nil && errors.As(err, &apiErr) {
+					ctx.state.sensitive = true // the token endpoint may echo the client secret
+				}
 				return fmt.Errorf("failed to get authentication token: %w", err)
 			}
 
@@ -111,7 +115,7 @@ func LoggingMiddleware(logger Logger) RequestMiddleware {
 
 			duration := time.Since(start)
 			if err != nil {
-				logger.Debug("Request %s %s failed after %v: %s", ctx.Method, ctx.Path, duration, loggableError(isSensitiveRequest(ctx) || isSensitiveError(err), err))
+				logger.Debug("Request %s %s failed after %v: %s", ctx.Method, ctx.Path, duration, loggableError(isSensitiveRequest(ctx), err))
 			} else {
 				logger.Debug("Request %s %s completed in %v", ctx.Method, ctx.Path, duration)
 			}
@@ -293,7 +297,9 @@ func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 
 // sensitivePaths are path fragments whose error text and error code no log line
 // contains: requests or responses on these paths carry credentials, private keys
-// or secret values, and the API may echo them in an error.
+// or secret values, and the API may echo them in an error. Calls that only may
+// contain a secret, such as creating a container deployment, are left out on
+// purpose: their validation errors are needed to debug them.
 var sensitivePaths = []string{
 	"/token",
 	"/kubeconfigs",
@@ -329,20 +335,6 @@ func isSensitiveRequest(ctx *RequestContext) bool {
 	}
 	return isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)) ||
 		(ctx.state != nil && ctx.state.sensitive)
-}
-
-// isSensitiveError reports whether the attempt behind err was sent to a sensitive
-// path, which a middleware may have hidden by restoring ctx.Request after next.
-func isSensitiveError(err error) bool {
-	var transportErr *transportError
-	var attemptErr *attemptError
-	switch {
-	case errors.As(err, &transportErr):
-		return transportErr.sensitive
-	case errors.As(err, &attemptErr):
-		return attemptErr.sensitive
-	}
-	return false
 }
 
 // isSensitiveURLError reports whether err is a url.Error for a sensitive URL.
@@ -397,7 +389,7 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				paths = append(paths, ctx.Request.Path)
 			}
 			sensitive := isSensitiveResponse(ctx)
-			if sensitive && ctx.Error != nil {
+			if failed := ctx.StatusCode < 200 || ctx.StatusCode >= 300; sensitive && (failed || ctx.Error != nil) {
 				// Error bodies on sensitive paths may echo secrets in fields the redaction list does not know.
 				logger.Info("Response Body: [error body omitted]")
 			} else {
