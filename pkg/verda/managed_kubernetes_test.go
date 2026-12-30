@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1017,5 +1019,101 @@ func TestManagedKubernetesKubeconfig_FormatRedactsKubeconfig(t *testing.T) {
 	}
 	if !strings.Contains(string(body), secret) {
 		t.Errorf("JSON encoding must keep the kubeconfig, got %s", body)
+	}
+}
+
+func TestManagedKubernetesService_ListVersions(t *testing.T) {
+	mockServer := testutil.NewMockServer()
+	defer mockServer.Close()
+
+	client := NewTestClient(t, mockServer)
+
+	var query url.Values
+	mockServer.SetHandler(http.MethodGet, "/mk8s/versions", func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"versions": {
+			"1.9.2":   {"isDefault": false, "isDeprecated": false, "locations": ["FIN-01"]},
+			"1.37.4":  {"isDefault": true,  "isDeprecated": false, "locations": ["FIN-01", "FIN-03"]},
+			"1.10.0":  {"isDefault": false, "isDeprecated": false, "locations": ["FIN-03"]},
+			"1.37.10": {"isDefault": false, "isDeprecated": false, "locations": ["FIN-03"]}
+		}}`)); err != nil {
+			t.Errorf("write mock response: %v", err)
+		}
+	})
+
+	t.Run("nil options: active only, newest first", func(t *testing.T) {
+		versions, err := client.ManagedKubernetes.ListVersions(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := query.Encode(); got != "active=true" {
+			t.Errorf("query = %q, want active=true", got)
+		}
+		var got []string
+		for _, v := range versions {
+			got = append(got, v.Version)
+		}
+		if want := []string{"1.37.10", "1.37.4", "1.10.0", "1.9.2"}; !slices.Equal(got, want) {
+			t.Errorf("versions = %v, want %v", got, want)
+		}
+		if !versions[1].IsDefault || versions[1].IsDeprecated || !slices.Equal(versions[1].Locations, []string{"FIN-01", "FIN-03"}) {
+			t.Errorf("unexpected 1.37.4 entry: %+v", versions[1])
+		}
+	})
+
+	t.Run("all filters", func(t *testing.T) {
+		def := false
+		_, err := client.ManagedKubernetes.ListVersions(context.Background(), &ListManagedKubernetesVersionsOptions{
+			Location:          "FIN-03",
+			Version:           "1.37.4",
+			Default:           &def,
+			IncludeDeprecated: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := query.Encode(), "default=false&location=FIN-03&version=1.37.4"; got != want {
+			t.Errorf("query = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestManagedKubernetesVersion_MarshalJSON(t *testing.T) {
+	out, err := json.Marshal(ManagedKubernetesVersion{Version: "1.37.4", IsDefault: true, Locations: []string{"FIN-03"}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := `{"version":"1.37.4","isDefault":true,"isDeprecated":false,"locations":["FIN-03"]}`; string(out) != want {
+		t.Errorf("json = %s, want %s", out, want)
+	}
+}
+
+func TestCompareKubernetesVersions(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"1.37.4", "1.37.4", 0},
+		{"v1.37.4", "1.37.4", 0},
+		{"1.37.10", "1.37.9", 1},
+		{"1.9.0", "1.10.0", -1},
+		{"2.0.0", "1.99.99", 1},
+		{"1.37", "1.37.0", -1},
+		{"1.37.x", "1.37.0", 1},
+		{"1.37.0-rc.1", "1.37.5", -1},
+		{"1.37.0-rc.1", "1.37.0", -1},
+		{"1.37.0-rc.1", "1.36.9", 1},
+		{"1.37.0-rc.2", "1.37.0-rc.10", -1},
+		{"1.37.0-alpha.1", "1.37.0-beta.1", -1},
+		{"1.37.0-rc", "1.37.0-rc.1", -1},
+		{"1.37.4+build.7", "1.37.4", 0},
+	} {
+		if got := CompareKubernetesVersions(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareKubernetesVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		if got := CompareKubernetesVersions(tc.b, tc.a); got != -tc.want {
+			t.Errorf("CompareKubernetesVersions(%q, %q) = %d, want %d", tc.b, tc.a, got, -tc.want)
+		}
 	}
 }

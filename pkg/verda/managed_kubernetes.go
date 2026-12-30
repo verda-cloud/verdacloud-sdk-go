@@ -17,9 +17,15 @@ package verda
 import (
 	"context"
 	"net/url"
+	"slices"
+	"strconv"
 )
 
-const managedKubernetesBasePath = "/mk8sclusters"
+const (
+	managedKubernetesBasePath = "/mk8sclusters"
+	// managedKubernetesVersionsPath is served by the v2 API (/v1/mk8s).
+	managedKubernetesVersionsPath = "/mk8s/versions"
+)
 
 type ManagedKubernetesService struct {
 	client *Client
@@ -147,6 +153,51 @@ func (s *ManagedKubernetesService) GetEnabledLocations(ctx context.Context) (*Ma
 		return nil, err
 	}
 	return &locations, nil
+}
+
+// ListVersions returns the registered Kubernetes versions, newest first.
+// With nil opts, or opts.IncludeDeprecated false, deprecated versions are
+// left out; create and upgrade reject them.
+func (s *ManagedKubernetesService) ListVersions(ctx context.Context, opts *ListManagedKubernetesVersionsOptions) ([]ManagedKubernetesVersion, error) {
+	if opts == nil {
+		opts = &ListManagedKubernetesVersionsOptions{}
+	}
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+
+	params := url.Values{}
+	if !opts.IncludeDeprecated {
+		params.Set("active", "true")
+	}
+	if opts.Location != "" {
+		params.Set("location", opts.Location)
+	}
+	if opts.Version != "" {
+		params.Set("version", opts.Version)
+	}
+	if opts.Default != nil {
+		params.Set("default", strconv.FormatBool(*opts.Default))
+	}
+	path := managedKubernetesVersionsPath
+	if len(params) > 0 {
+		path += "?" + params.Encode()
+	}
+
+	resp, _, err := getRequest[managedKubernetesVersionsResponse](ctx, s.client, path)
+	if err != nil {
+		return nil, err
+	}
+
+	versions := make([]ManagedKubernetesVersion, 0, len(resp.Versions))
+	for version, v := range resp.Versions {
+		v.Version = version
+		versions = append(versions, v)
+	}
+	slices.SortFunc(versions, func(a, b ManagedKubernetesVersion) int {
+		return CompareKubernetesVersions(b.Version, a.Version)
+	})
+	return versions, nil
 }
 
 func (s *ManagedKubernetesService) ListNodePools(ctx context.Context, location, clusterName string) ([]ManagedKubernetesNodePool, error) {

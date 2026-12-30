@@ -134,6 +134,8 @@ func TestManagedKubernetesReadOnly(t *testing.T) {
 	}
 	t.Logf("project has %d managed Kubernetes clusters", len(clusters))
 
+	checkListVersions(ctx, t, client)
+
 	if len(enabled.Locations) == 0 {
 		t.Skip("no location is enabled for managed Kubernetes; skipping the not-found checks")
 	}
@@ -154,6 +156,50 @@ func TestManagedKubernetesReadOnly(t *testing.T) {
 		return client.ManagedKubernetes.GetKubeconfig(c, location, missing, missingKubeconfigID(missing))
 	})
 	requireAPIError(t, err, http.StatusNotFound, mk8sCodeNotFound, mk8sReasonClusterNotFound)
+}
+
+// checkListVersions checks that ListVersions returns active versions newest
+// first by default, and that IncludeDeprecated returns a superset.
+func checkListVersions(ctx context.Context, t *testing.T, client *verda.Client) {
+	t.Helper()
+
+	active, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesVersion, error) {
+		return client.ManagedKubernetes.ListVersions(c, nil)
+	})
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	all, err := call(ctx, func(c context.Context) ([]verda.ManagedKubernetesVersion, error) {
+		return client.ManagedKubernetes.ListVersions(c, &verda.ListManagedKubernetesVersionsOptions{IncludeDeprecated: true})
+	})
+	if err != nil {
+		t.Fatalf("ListVersions(IncludeDeprecated): %v", err)
+	}
+
+	defaults := 0
+	for i, v := range active {
+		if v.IsDeprecated {
+			t.Errorf("ListVersions(nil) returned deprecated version %s", v.Version)
+		}
+		if v.IsDefault {
+			defaults++
+		}
+		if len(v.Locations) == 0 {
+			t.Errorf("version %s has no locations", v.Version)
+		}
+		if i > 0 && verda.CompareKubernetesVersions(active[i-1].Version, v.Version) <= 0 {
+			t.Errorf("versions not sorted newest first: %s before %s", active[i-1].Version, v.Version)
+		}
+	}
+	if defaults > 1 {
+		t.Errorf("ListVersions returned %d default versions, want at most 1", defaults)
+	}
+	for _, v := range active {
+		if !slices.ContainsFunc(all, func(a verda.ManagedKubernetesVersion) bool { return a.Version == v.Version }) {
+			t.Errorf("ListVersions(IncludeDeprecated) does not contain active version %s", v.Version)
+		}
+	}
+	t.Logf("%d active and %d deprecated Kubernetes versions", len(active), len(all)-len(active))
 }
 
 // TestManagedKubernetesLifecycle creates a cluster with one node pool and a

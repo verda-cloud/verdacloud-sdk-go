@@ -483,10 +483,22 @@ ctx := context.Background()
 // Locations where the project may create clusters
 locations, err := client.ManagedKubernetes.GetEnabledLocations(ctx)
 
+// Active Kubernetes versions in a location, newest first. Deprecated versions are
+// left out unless IncludeDeprecated is set; create and upgrade reject them.
+versions, err := client.ManagedKubernetes.ListVersions(ctx, &verda.ListManagedKubernetesVersionsOptions{
+    Location: "FIN-03",
+})
+if err != nil {
+    return err
+}
+if len(versions) == 0 {
+    return errors.New("no active Kubernetes version in FIN-03")
+}
+
 // Create a cluster on an existing private network and subnet (see Private Networks)
 cluster, err := client.ManagedKubernetes.Create(ctx, verda.CreateManagedKubernetesClusterRequest{
     Name:              "my-cluster", // DNS-1123 label, max 30 characters
-    KubernetesVersion: "1.36.4",
+    KubernetesVersion: versions[0].Version,
     Location:          "FIN-03",
     NetworkID:         network.ID,
     SubnetID:          subnet.ID,
