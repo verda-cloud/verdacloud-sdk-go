@@ -868,6 +868,26 @@ func TestLoggersOmitErrorTextOnSensitivePaths(t *testing.T) {
 	})
 }
 
+// With a logger outside authentication, the logger sees the error of the token request.
+func TestLoggingMiddleware_OmitsTokenErrorText(t *testing.T) {
+	const secret = "SECRET"
+	logger := &recordingLogger{}
+	client, err := NewClient(WithBaseURL("http://api.test"), WithClientID("id"), WithClientSecret("client-secret"),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusBadRequest, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(secret))}, nil
+		})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetRequestMiddleware([]RequestMiddleware{LoggingMiddleware(logger), AuthenticationMiddleware()})
+	if _, err := client.Balance.Get(context.Background()); err == nil || !strings.Contains(err.Error(), secret) {
+		t.Errorf("expected the caller to get the full error, got %v", err)
+	}
+	if logs := strings.Join(logger.lines, "\n"); strings.Contains(logs, secret) || !strings.Contains(logs, "status 400") {
+		t.Errorf("expected only the status in the logs:\n%s", logs)
+	}
+}
+
 func TestRedactDebugBody(t *testing.T) {
 	const secret = "private-data"
 	for _, tc := range []struct{ path, field string }{
