@@ -868,6 +868,79 @@ func TestLoggersOmitErrorTextOnSensitivePaths(t *testing.T) {
 	})
 }
 
+// The path in the context is not always where a request went: the loggers must use what Do really sent.
+func TestLoggersFollowTheRequestThatWasSent(t *testing.T) {
+	const secret = "SECRET"
+	respond := func(r *http.Request, status int, body string) *http.Response {
+		return &http.Response{StatusCode: status, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	redirect := func(r *http.Request) *http.Response {
+		resp := respond(r, http.StatusSeeOther, "")
+		resp.Header.Set("Location", "/secrets")
+		return resp
+	}
+	// swapURL sends the request to /secrets and restores the URL before the loggers look
+	swapURL := func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			original := ctx.Request.URL
+			ctx.Request.URL = original.JoinPath("/secrets")
+			defer func() { ctx.Request.URL = original }()
+			return next(ctx)
+		}
+	}
+	passThrough := func(next RequestHandler) RequestHandler { return next }
+
+	tests := []struct {
+		name      string
+		inner     RequestMiddleware
+		transport func(r *http.Request) (*http.Response, error)
+	}{
+		{"swapped URL", swapURL, func(r *http.Request) (*http.Response, error) {
+			resp := respond(r, http.StatusBadRequest, secret)
+			resp.Request = nil // a transport need not say which request it answers
+			return resp, nil
+		}},
+		{"redirect that is answered with an error", passThrough, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/start" {
+				return redirect(r), nil
+			}
+			return respond(r, http.StatusBadRequest, secret), nil
+		}},
+		{"redirect that is answered with a secret", passThrough, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/start" {
+				return redirect(r), nil
+			}
+			return respond(r, http.StatusOK, `{"value":"`+secret+`"}`), nil
+		}},
+		{"redirect that fails", passThrough, func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/start" {
+				return redirect(r), nil
+			}
+			return nil, errors.New(secret)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := &recordingLogger{}
+			client, err := NewClient(WithBaseURL("http://api.test"), WithClientID("id"), WithClientSecret("client-secret"), WithLogger(logger),
+				WithHTTPClient(&http.Client{Transport: roundTripFunc(tt.transport)}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.SetRequestMiddleware([]RequestMiddleware{LoggingMiddleware(logger), ExponentialBackoffRetryMiddleware(1, time.Microsecond, logger), tt.inner})
+			client.AddResponseMiddleware(DebugResponseLoggingMiddleware(logger))
+			req, err := client.NewRequest(context.Background(), http.MethodGet, "/start", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = client.Do(req, nil) //nolint:errcheck // only the logs matter
+			if logs := strings.Join(logger.lines, "\n"); strings.Contains(logs, secret) || !strings.Contains(logs, "/start") {
+				t.Errorf("secret leaked into logs:\n%s", logs)
+			}
+		})
+	}
+}
+
 // With a logger outside authentication, the logger sees the error of the token request.
 func TestLoggingMiddleware_OmitsTokenErrorText(t *testing.T) {
 	const secret = "SECRET"
