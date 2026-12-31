@@ -91,7 +91,7 @@ client.Middleware.AddRequestMiddleware(func(next verda.RequestHandler) verda.Req
 })
 ```
 
-Default middleware includes: authentication, JSON content-type, user agent, error handling, and logging when a logger is set.
+Default middleware includes: authentication, JSON content-type, user agent, error handling, and logging when a logger is set. Retries are not on by default; see [Retries](#retries). Before you write your own middleware, read [Custom Request Middleware](#custom-request-middleware).
 
 ## Usage
 
@@ -670,6 +670,32 @@ bearer, err := client.Auth.GetBearerTokenContext(ctx)
 
 `Authenticate`, `RefreshToken`, `GetValidToken` and `GetBearerToken` are deprecated: they use `context.Background()` and are never canceled. Use `AuthenticateContext`, `RefreshTokenContext`, `GetValidTokenContext` and `GetBearerTokenContext` instead. Custom middleware can read the request's context with `ctx.Context()` on `*verda.RequestContext`.
 
+### Retries
+
+Retries are off by default. Enable them by adding the retry middleware:
+
+```go
+client.AddRequestMiddleware(verda.ExponentialBackoffRetryMiddleware(3, 500*time.Millisecond, client.Logger))
+```
+
+- **Reads** (GET, HEAD and OPTIONS without a body) are retried on 408, 429, any 5xx and any transport error, including a response body that is cut short.
+- **Writes** (POST, PUT, PATCH, DELETE) are never retried. The API uses PUT for actions such as attaching a volume, and POST creates resources with server-generated IDs, so repeating a write that succeeded could act twice.
+- The wait doubles for each retry, varies by ±50% and never exceeds 30 seconds.
+- Every attempt starts from the request as the retry middleware received it. Middleware added after it runs again for each attempt.
+- Retrying stops when the request's context is done. A call can take up to `(retries+1) × HTTPClient.Timeout` plus the waits, so set a context deadline if you need a limit.
+- Calls that do not use the middleware are not retried, such as the instance type availability check and the OAuth token request.
+- If the transport of your `http.Client` also retries, a failure is retried by both.
+
+### Custom Request Middleware
+
+A request middleware wraps the real HTTP call, also when you do not use retries:
+
+- Every call to `next(ctx)` sends a request, and code after it runs once the response is back. It can no longer change or stop that request, so change headers and check conditions before `next(ctx)`. Older SDK versions sent the request after all middleware had returned.
+- For a non-2xx answer `next(ctx)` returns the `*APIError`. Match it with `errors.As`, because another middleware may wrap it. Wrapping it does not change what `Do` returns.
+- If a middleware returns its own error after the server answered, `Do` returns the response together with an error such as `request middleware failed after the server answered 201`. Service methods return only the error. A write may have taken effect, so check the server before you repeat it. A value the API shows only once, such as a new inference API key, is lost in that case.
+- If you replace `ctx.Request`, the new request is the one that is sent, including the bearer token.
+- Return only after `next(ctx)` has returned. To limit the time of a call, set a deadline on the request's context.
+
 ### Debug Logging
 
 **Optional and disabled by default.** There are two ways to enable detailed debug logging:
@@ -694,7 +720,7 @@ export VERDA_DEBUG=true
 go run main.go
 ```
 
-Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where only the status of an error is logged. Errors of other calls that may contain a secret, such as creating a container deployment with environment values, are logged. `WithDebugLogging(true)` also enables basic request timing logs.
+Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/token`, `/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where only the status of an error is logged. Errors of other calls that may contain a secret, such as creating a container deployment with environment values, are logged. `WithDebugLogging(true)` also enables basic request timing logs.
 
 Useful for debugging API issues. In production, leave it off.
 

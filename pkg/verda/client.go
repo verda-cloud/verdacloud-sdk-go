@@ -225,11 +225,20 @@ func (c *Client) NewRequest(ctx context.Context, method, path string, body io.Re
 	return req, nil
 }
 
-// Do executes the request through middleware and returns the parsed response
+// Do executes the request through middleware and returns the parsed response.
+//
+// The request middleware wraps the real HTTP call: every call to next sends a
+// request, and returns its *APIError for a non-2xx answer. When a middleware
+// fails on its own after the server answered, Do returns the response together
+// with that error, because a write may have taken effect.
 func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 	// Snapshot middleware to avoid race conditions
 	requestMiddleware, responseMiddleware := c.Middleware.Snapshot()
 
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	st := &callState{}
 	reqCtx := &RequestContext{
 		Method:  req.Method,
 		Path:    req.URL.Path,
@@ -238,74 +247,166 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 		Query:   req.URL.Query(),
 		Client:  c,
 		Request: req,
+		state:   st,
 	}
 
-	requestHandler := c.buildRequestChain(requestMiddleware)
-	if err := requestHandler(reqCtx); err != nil {
-		return nil, fmt.Errorf("request middleware failed: %w", err)
+	chainErr := c.buildRequestChain(st, req, requestMiddleware)(reqCtx)
+	if st.attempts == 0 && chainErr == nil {
+		// A middleware returned without calling next: send once anyway
+		chainErr = c.send(st, reqCtx)
 	}
 
-	// Apply middleware-modified headers back to the request
-	for name, values := range reqCtx.Headers {
-		req.Header.Del(name)
-		for _, value := range values {
-			req.Header.Add(name, value)
-		}
+	// Leave the headers of the middleware on the caller's request
+	setHeaders(req.Header, reqCtx.Headers)
+
+	var canceled *canceledError
+	if errors.As(chainErr, &canceled) && st.owns(chainErr) {
+		// Do not hide behind the last answer that the caller gave up
+		return st.response(), chainErr
+	}
+	if chainErr != nil && !st.owns(chainErr) {
+		return st.middlewareFailure(chainErr, result)
+	}
+	// A middleware that wraps the error of next does not change the result
+	if st.resp == nil || st.readErr != nil {
+		return st.response(), st.err
 	}
 
-	resp, err := c.HTTPClient.Do(req) //nolint:gosec // G704: SDK client - URL is configured by caller
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-
-	wrappedResp := &Response{Response: resp}
-
-	bodyBytes, err := readAndCloseResponseBody(resp)
-	if err != nil {
-		return wrappedResp, err
-	}
-
-	var parseErr error
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		parseErr = parseAPIError(resp.StatusCode, bodyBytes)
-	} else if result != nil {
-		trimmed := bytes.TrimSpace(bodyBytes)
-		if len(trimmed) > 0 {
-			if err := json.Unmarshal(trimmed, result); err != nil {
-				parseErr = fmt.Errorf("failed to unmarshal response: %w", err)
-			}
-		}
+	parseErr := st.err
+	if parseErr == nil {
+		parseErr = decodeResult(st.body, result)
 	}
 
 	respCtx := &ResponseContext{
 		Request:    reqCtx,
-		Response:   resp,
-		Body:       bodyBytes,
-		StatusCode: resp.StatusCode,
+		Response:   st.resp,
+		Body:       st.body,
+		StatusCode: st.resp.StatusCode,
 		Error:      parseErr,
 	}
 
 	responseHandler := c.buildResponseChain(responseMiddleware)
 	if middlewareErr := responseHandler(respCtx); middlewareErr != nil {
-		return wrappedResp, fmt.Errorf("response middleware failed: %w", middlewareErr)
+		return st.response(), fmt.Errorf("response middleware failed: %w", middlewareErr)
 	}
 
-	if respCtx.Error != nil {
-		return wrappedResp, respCtx.Error
-	}
-
-	return wrappedResp, nil
+	return st.response(), respCtx.Error
 }
 
-func (c *Client) buildRequestChain(requestMiddleware []RequestMiddleware) RequestHandler {
-	//nolint:revive // ctx unused in default no-op handler
-	handler := func(ctx *RequestContext) error {
+// callState is what one Do call really sent and got back, whatever a middleware
+// changes in its context or returns as an error. The fields from
+// resp on describe the latest attempt.
+type callState struct {
+	attempts int
+	wrote    bool // a write was sent, so the call must not be repeated
+	// sensitive is true when the token request failed: error text must stay out of the logs
+	sensitive bool
+	resp      *http.Response
+	body      []byte
+	err       error // *APIError for a non-2xx answer, else the transport or read error
+	readErr   error // the body could not be read
+}
+
+// owns reports whether err is, or wraps, the error of the latest attempt.
+func (st *callState) owns(err error) bool {
+	return st.err != nil && errors.Is(err, st.err)
+}
+
+// response is the response of the latest attempt, or nil when there is none.
+func (st *callState) response() *Response {
+	if st.resp == nil {
 		return nil
 	}
+	return &Response{Response: st.resp}
+}
+
+// middlewareFailure is the outcome of a call that a middleware failed with an
+// error of its own. If the server answered, the answer stays available.
+func (st *callState) middlewareFailure(err error, result any) (*Response, error) {
+	if st.resp == nil {
+		return nil, fmt.Errorf("request middleware failed: %w", err)
+	}
+	err = fmt.Errorf("request middleware failed after the server answered %d: %w", st.resp.StatusCode, err)
+	answerErr := st.err
+	if answerErr == nil {
+		answerErr = decodeResult(st.body, result)
+	}
+	if answerErr != nil {
+		err = errors.Join(err, answerErr)
+	}
+	return st.response(), err
+}
+
+// send makes one HTTP request and records the outcome in st.
+func (c *Client) send(st *callState, reqCtx *RequestContext) error {
+	// A copy, because net/http may still use the request of an earlier attempt
+	req := reqCtx.Request.Clone(reqCtx.Context())
+	req.Trailer = reqCtx.Request.Trailer // the caller may fill it while the body is read
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	setHeaders(req.Header, reqCtx.Headers)
+
+	*st = callState{attempts: st.attempts + 1, wrote: st.wrote || !isReadMethod(req.Method), sensitive: st.sensitive}
+
+	resp, err := c.HTTPClient.Do(req) //nolint:gosec // G704: SDK client - URL is configured by caller
+	if err != nil {
+		st.err = fmt.Errorf("request failed: %w", err)
+		return st.err
+	}
+	st.resp = resp
+
+	if st.body, st.readErr = readAndCloseResponseBody(resp); st.readErr != nil {
+		st.err = st.readErr
+		return st.err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		st.err = parseAPIError(resp.StatusCode, st.body)
+	}
+	return st.err
+}
+
+// setHeaders copies src into dst under canonical names, replacing what dst has.
+func setHeaders(dst, src http.Header) {
+	for name, values := range src {
+		dst.Del(name)
+		for _, value := range values {
+			dst.Add(name, value)
+		}
+	}
+}
+
+// decodeResult decodes a successful response body into result. An empty body or
+// a nil result is not an error.
+func decodeResult(body []byte, result any) error {
+	trimmed := bytes.TrimSpace(body)
+	if result == nil || len(trimmed) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, result); err != nil {
+		return fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	return nil
+}
+
+// buildRequestChain wraps the HTTP call in the middleware. Every handler gets a
+// context that carries st and a request, also when a middleware passed on a
+// context of its own.
+func (c *Client) buildRequestChain(st *callState, req *http.Request, requestMiddleware []RequestMiddleware) RequestHandler {
+	complete := func(next RequestHandler) RequestHandler {
+		return func(ctx *RequestContext) error {
+			ctx.state = st
+			if ctx.Request == nil {
+				ctx.Request = req
+			}
+			return next(ctx)
+		}
+	}
+	handler := complete(func(ctx *RequestContext) error { return c.send(st, ctx) })
 
 	// Reverse order so last middleware wraps first
 	for i := len(requestMiddleware) - 1; i >= 0; i-- {
-		handler = requestMiddleware[i](handler)
+		handler = complete(requestMiddleware[i](handler))
 	}
 
 	return handler

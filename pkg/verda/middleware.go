@@ -36,6 +36,8 @@ type RequestContext struct {
 	Query   url.Values
 	Request *http.Request
 	Client  *Client
+
+	state *callState // nil in a context that Client.Do did not build
 }
 
 // Context returns the context of the underlying request, or context.Background() if there is none
@@ -67,6 +69,9 @@ func AuthenticationMiddleware() RequestMiddleware {
 		return func(ctx *RequestContext) error {
 			bearerToken, err := ctx.Client.Auth.GetBearerTokenContext(ctx.Context())
 			if err != nil {
+				if ctx.state != nil {
+					ctx.state.sensitive = true // the token endpoint may echo the client secret
+				}
 				return fmt.Errorf("failed to get authentication token: %w", err)
 			}
 
@@ -301,9 +306,11 @@ func isSensitivePath(path string) bool {
 	return slices.ContainsFunc(sensitivePaths, func(p string) bool { return strings.Contains(path, p) })
 }
 
-// isSensitiveRequest checks the path the middleware chain saw and the path of the request itself.
+// isSensitiveRequest checks the path the middleware chain saw, the path of the
+// request itself, and whether the token request failed.
 func isSensitiveRequest(ctx *RequestContext) bool {
-	return ctx != nil && (isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)))
+	return ctx != nil && (isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)) ||
+		(ctx.state != nil && ctx.state.sensitive))
 }
 
 // requestPath is the URL path of req, or "" when there is none.

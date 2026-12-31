@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -32,12 +33,17 @@ const maxRetryDelay = 30 * time.Second
 const jitterPercent = 0.5
 
 // ExponentialBackoffRetryMiddleware retries reads (GET, HEAD and OPTIONS without
-// a body) that failed with 408, 429, any 5xx or a connection problem. The wait
+// a body) that failed with 408, 429, any 5xx or any transport error, including a
+// response body that is cut short and an untrusted certificate. The wait
 // starts at initialDelay, doubles for each retry and never exceeds 30 seconds.
 // Retrying stops when the request's context is done.
 //
+// Every attempt starts from the request as this middleware received it, and
+// middleware after this one runs again on it.
+//
 // Writes are never retried: the API uses PUT for actions and creates resources
 // with server-generated IDs, so repeating a write that succeeded could act twice.
+// Calls that bypass the middleware, such as the OAuth token request, are not retried.
 func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duration, logger Logger) RequestMiddleware {
 	if logger == nil {
 		logger = &NoOpLogger{}
@@ -51,12 +57,13 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 
 			var lastErr error
 			callerCtx := ctx.Context()
+			received := *ctx
 
 			for attempt := 0; attempt <= maxRetries; attempt++ {
 				if attempt > 0 {
 					// Don't retry once the caller has given up
 					if callerCtx.Err() != nil {
-						return canceledError(attempt, callerCtx.Err(), lastErr)
+						return newCanceledError(attempt, callerCtx.Err(), lastErr)
 					}
 
 					delay := retryDelay(initialDelay, attempt, (cryptoRandFloat64()*2-1)*jitterPercent)
@@ -65,16 +72,19 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 					select {
 					case <-time.After(delay):
 					case <-callerCtx.Done():
-						return canceledError(attempt, callerCtx.Err(), lastErr)
+						return newCanceledError(attempt, callerCtx.Err(), lastErr)
 					}
 				}
 
-				lastErr = next(ctx)
+				sentBefore := ctx.attempts()
+				pass := received.clone()
+				lastErr = next(pass)
+				*ctx = *pass // for the response middleware and the caller's request
 				if lastErr == nil {
 					return nil
 				}
 
-				if !shouldRetry(lastErr) {
+				if !retryDecision(ctx, lastErr, ctx.attempts() > sentBefore) {
 					logger.Debug("Request %s %s failed with non-retryable error: %s", ctx.Method, ctx.Path, loggableError(isSensitiveRequest(ctx), lastErr))
 					return lastErr
 				}
@@ -98,8 +108,48 @@ func isReadMethod(method string) bool {
 	return method == "" || method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
-func canceledError(attempts int, ctxErr, lastErr error) error {
-	return fmt.Errorf("request canceled after %d attempts: %w (last error: %w)", attempts, ctxErr, lastErr)
+// retryDecision reports whether a failed pass through the middleware may be
+// repeated. sent tells whether the pass sent a request.
+func retryDecision(ctx *RequestContext, err error, sent bool) bool {
+	if !sent {
+		return shouldRetry(err) // failed earlier, for example in the token request
+	}
+	// A middleware may turn a read into a write, or return an error of its own
+	// after a request that succeeded: only the request's own failure is retried.
+	if ctx.state.wrote || !ctx.state.owns(err) {
+		return false
+	}
+	var apiErr *APIError
+	return !errors.As(ctx.state.err, &apiErr) || shouldRetry(apiErr) // any transport error is worth a retry
+}
+
+// clone copies the context with everything a middleware may change in place.
+func (ctx *RequestContext) clone() *RequestContext {
+	c := *ctx
+	c.Headers = ctx.Headers.Clone()
+	c.Query = url.Values(http.Header(ctx.Query).Clone())
+	if ctx.Request != nil {
+		c.Request = ctx.Request.Clone(ctx.Request.Context())
+	}
+	return &c
+}
+
+// attempts is the number of requests the call has sent so far.
+func (ctx *RequestContext) attempts() int {
+	if ctx.state == nil {
+		return 0
+	}
+	return ctx.state.attempts
+}
+
+// canceledError says that the caller gave up between two attempts.
+type canceledError struct{ err error }
+
+func (e *canceledError) Error() string { return e.err.Error() }
+func (e *canceledError) Unwrap() error { return e.err }
+
+func newCanceledError(attempts int, ctxErr, lastErr error) error {
+	return &canceledError{err: fmt.Errorf("request canceled after %d attempts: %w (last error: %w)", attempts, ctxErr, lastErr)}
 }
 
 // retryDelay is the wait before retry number attempt (1 for the first retry):
