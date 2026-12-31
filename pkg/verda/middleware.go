@@ -188,8 +188,10 @@ func CacheMiddleware() ResponseMiddleware {
 
 const redacted = "[REDACTED]"
 
-// redactDebugBody removes sensitive fields before a JSON body is logged.
-func redactDebugBody(body []byte, path string) string {
+// redactDebugBody removes sensitive fields before a JSON body is logged. Some
+// field names are sensitive only on some paths: pass every path the body may
+// belong to, because a middleware or a redirect can lead to another one.
+func redactDebugBody(body []byte, paths ...string) string {
 	if len(body) == 0 {
 		return "[empty]"
 	}
@@ -203,6 +205,8 @@ func redactDebugBody(body []byte, path string) string {
 	if decoder.Decode(new(any)) != io.EOF {
 		return "[invalid JSON body omitted]"
 	}
+	hasSecretValue := slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "/secrets") })
+	hasPlainKey := slices.ContainsFunc(paths, func(p string) bool { return strings.Contains(p, "/inference/api-keys") })
 	var redact func(any)
 	redact = func(v any) {
 		switch v := v.(type) {
@@ -216,8 +220,8 @@ func redactDebugBody(body []byte, path string) string {
 					name == "access_key_id", name == "secret_access_key", name == "startup_script", name == "script",
 					name == "host_data", name == "id_block", name == "id_auth",
 					name == "mr_config_id", name == "mr_owner", name == "mr_owner_config",
-					name == "value" && strings.HasSuffix(path, "/secrets"),
-					name == "key" && strings.Contains(path, "/inference/api-keys"):
+					name == "value" && hasSecretValue,
+					name == "key" && hasPlainKey:
 					v[key] = redacted
 				default:
 					redact(value)
@@ -272,7 +276,7 @@ func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 					data, readErr := io.ReadAll(body)
 					closeErr := body.Close()
 					if readErr == nil && closeErr == nil {
-						logger.Info("Request Body: %s", redactDebugBody(data, ctx.Path))
+						logger.Info("Request Body: %s", redactDebugBody(data, ctx.Path, requestPath(ctx.Request)))
 					} else {
 						logger.Info("Request Body: [unreadable body omitted]")
 					}
@@ -307,7 +311,7 @@ func isSensitivePath(path string) bool {
 }
 
 // isSensitiveRequest checks the path the middleware chain saw, the path of the
-// request itself, and whether the token request failed.
+// request itself, and where Client.Do really sent it.
 func isSensitiveRequest(ctx *RequestContext) bool {
 	return ctx != nil && (isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)) ||
 		(ctx.state != nil && ctx.state.sensitive))
@@ -319,6 +323,15 @@ func requestPath(req *http.Request) string {
 		return ""
 	}
 	return req.URL.Path
+}
+
+// answeredPath is the path of the request that resp answers, which a redirect
+// may have changed, or "" when it is unknown.
+func answeredPath(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	return requestPath(resp.Request)
 }
 
 // loggableError renders err for a log line. On a sensitive path only the status is kept.
@@ -343,16 +356,16 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				logger.Info("Response Headers:")
 				logDebugHeaders(logger, ctx.Response.Header)
 			}
-			path := ""
+			paths := []string{answeredPath(ctx.Response)}
 			if ctx.Request != nil {
-				path = ctx.Request.Path
+				paths = append(paths, ctx.Request.Path)
 			}
 			sensitive := isSensitiveRequest(ctx.Request)
 			if failed := ctx.StatusCode < 200 || ctx.StatusCode >= 300; sensitive && (failed || ctx.Error != nil) {
 				// The error may echo a secret in a field the redaction list does not know
 				logger.Info("Response Body: [error body omitted]")
 			} else {
-				logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
+				logger.Info("Response Body: %s", redactDebugBody(ctx.Body, paths...))
 			}
 			if ctx.Error != nil {
 				logger.Info("Error: %s", loggableError(sensitive, ctx.Error))

@@ -680,8 +680,9 @@ client.AddRequestMiddleware(verda.ExponentialBackoffRetryMiddleware(3, 500*time.
 
 - **Reads** (GET, HEAD and OPTIONS without a body) are retried on 408, 429, any 5xx and any transport error, including a response body that is cut short.
 - **Writes** (POST, PUT, PATCH, DELETE) are never retried. The API uses PUT for actions such as attaching a volume, and POST creates resources with server-generated IDs, so repeating a write that succeeded could act twice.
-- The wait doubles for each retry, varies by ±50% and never exceeds 30 seconds.
+- The wait doubles for each retry, varies by ±50% and never exceeds 30 seconds. A `Retry-After` header on a 429 or 503 can raise it up to that limit.
 - Every attempt starts from the request as the retry middleware received it. Middleware added after it runs again for each attempt.
+- A redirect that your HTTP client refuses (your `CheckRedirect`, or Go's limit of 10) is not retried.
 - Retrying stops when the request's context is done. A call can take up to `(retries+1) × HTTPClient.Timeout` plus the waits, so set a context deadline if you need a limit.
 - Calls that do not use the middleware are not retried, such as the instance type availability check and the OAuth token request.
 - If the transport of your `http.Client` also retries, a failure is retried by both.

@@ -22,6 +22,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,8 +36,9 @@ const jitterPercent = 0.5
 // ExponentialBackoffRetryMiddleware retries reads (GET, HEAD and OPTIONS without
 // a body) that failed with 408, 429, any 5xx or any transport error, including a
 // response body that is cut short and an untrusted certificate. The wait
-// starts at initialDelay, doubles for each retry and never exceeds 30 seconds.
-// Retrying stops when the request's context is done.
+// starts at initialDelay, doubles for each retry and never exceeds 30 seconds. A
+// Retry-After header on a 429 or 503 can raise it up to that limit. Retrying
+// stops when the request's context is done.
 //
 // Every attempt starts from the request as this middleware received it, and
 // middleware after this one runs again on it.
@@ -55,6 +57,14 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 				return next(ctx)
 			}
 
+			if ctx.state != nil {
+				if ctx.state.retrying {
+					return next(ctx)
+				}
+				ctx.state.retrying = true
+				defer func() { ctx.state.retrying = false }()
+			}
+
 			var lastErr error
 			callerCtx := ctx.Context()
 			received := *ctx
@@ -66,7 +76,7 @@ func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duratio
 						return newCanceledError(attempt, callerCtx.Err(), lastErr)
 					}
 
-					delay := retryDelay(initialDelay, attempt, (cryptoRandFloat64()*2-1)*jitterPercent)
+					delay := max(retryDelay(initialDelay, attempt, (cryptoRandFloat64()*2-1)*jitterPercent), retryAfter(ctx, time.Now()))
 					logger.Debug("Retrying request %s %s (attempt %d/%d) after %v",
 						ctx.Method, ctx.Path, attempt+1, maxRetries+1, delay)
 					select {
@@ -116,7 +126,7 @@ func retryDecision(ctx *RequestContext, err error, sent bool) bool {
 	}
 	// A middleware may turn a read into a write, or return an error of its own
 	// after a request that succeeded: only the request's own failure is retried.
-	if ctx.state.wrote || !ctx.state.owns(err) {
+	if ctx.state.wrote || ctx.state.redirectRefused || !ctx.state.owns(err) {
 		return false
 	}
 	var apiErr *APIError
@@ -132,6 +142,48 @@ func (ctx *RequestContext) clone() *RequestContext {
 		c.Request = ctx.Request.Clone(ctx.Request.Context())
 	}
 	return &c
+}
+
+// retryAfter is the wait the server asked for in its last answer, if any.
+func retryAfter(ctx *RequestContext, now time.Time) time.Duration {
+	if ctx.state == nil || ctx.state.resp == nil {
+		return 0
+	}
+	resp := ctx.state.resp
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+		return 0
+	}
+	return parseRetryAfter(resp.Header.Get("Retry-After"), now)
+}
+
+// parseRetryAfter reads a Retry-After value (whole seconds or an HTTP date).
+// Malformed and past values give 0; anything above the retry ceiling is clamped to it.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if isDigits(value) {
+		secs, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || secs >= int64(maxRetryDelay/time.Second) {
+			return maxRetryDelay
+		}
+		return time.Duration(secs) * time.Second
+	}
+	date, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	return min(max(date.Sub(now), 0), maxRetryDelay)
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // attempts is the number of requests the call has sent so far.

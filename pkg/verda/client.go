@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -294,17 +295,23 @@ func (c *Client) Do(req *http.Request, result any) (*Response, error) {
 }
 
 // callState is what one Do call really sent and got back, whatever a middleware
-// changes in its context or returns as an error. The fields from
-// resp on describe the latest attempt.
+// changes in its context or returns as an error.
 type callState struct {
-	attempts int
-	wrote    bool // a write was sent, so the call must not be repeated
-	// sensitive is true when the token request failed: error text must stay out of the logs
-	sensitive bool
-	resp      *http.Response
-	body      []byte
-	err       error // *APIError for a non-2xx answer, else the transport or read error
-	readErr   error // the body could not be read
+	attempts  int
+	wrote     bool // a write was sent, so the call must not be repeated
+	sensitive bool // a request went to a sensitive path, so error text must stay out of the logs
+	retrying  bool // a retry middleware is at work, so an inner one must not multiply the attempts
+
+	attempt
+}
+
+// attempt is the outcome of the latest HTTP request of a call.
+type attempt struct {
+	resp            *http.Response
+	body            []byte
+	err             error // *APIError for a non-2xx answer, else the transport or read error
+	readErr         error // the body could not be read
+	redirectRefused bool  // the redirect policy refused, as it would again
 }
 
 // owns reports whether err is, or wraps, the error of the latest attempt.
@@ -347,14 +354,21 @@ func (c *Client) send(st *callState, reqCtx *RequestContext) error {
 	}
 	setHeaders(req.Header, reqCtx.Headers)
 
-	*st = callState{attempts: st.attempts + 1, wrote: st.wrote || !isReadMethod(req.Method), sensitive: st.sensitive}
+	st.attempts++
+	st.wrote = st.wrote || !isReadMethod(req.Method)
+	st.sensitive = st.sensitive || isSensitivePath(requestPath(req))
+	st.attempt = attempt{}
 
 	resp, err := c.HTTPClient.Do(req) //nolint:gosec // G704: SDK client - URL is configured by caller
 	if err != nil {
+		var urlErr *url.Error // names the last URL, which may be the target of a redirect
+		st.sensitive = st.sensitive || (errors.As(err, &urlErr) && isSensitivePath(urlErr.URL))
+		st.redirectRefused = resp != nil // net/http returns both only in this case
 		st.err = fmt.Errorf("request failed: %w", err)
 		return st.err
 	}
 	st.resp = resp
+	st.sensitive = st.sensitive || isSensitivePath(answeredPath(resp))
 
 	if st.body, st.readErr = readAndCloseResponseBody(resp); st.readErr != nil {
 		st.err = st.readErr
