@@ -17,15 +17,13 @@ package verda
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -98,16 +96,6 @@ func JSONContentTypeMiddleware() RequestMiddleware {
 	return ContentTypeMiddleware("application/json")
 }
 
-// cryptoRandFloat64 uses crypto/rand for jitter to prevent thundering herd on retries
-func cryptoRandFloat64() float64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0
-	}
-	// Convert random bytes to float64 in [0,1) using mantissa bits
-	return float64(binary.BigEndian.Uint64(b[:])&((1<<53)-1)) / (1 << 53)
-}
-
 func LoggingMiddleware(logger Logger) RequestMiddleware {
 	return func(next RequestHandler) RequestHandler {
 		return func(ctx *RequestContext) error {
@@ -118,7 +106,7 @@ func LoggingMiddleware(logger Logger) RequestMiddleware {
 
 			duration := time.Since(start)
 			if err != nil {
-				logger.Debug("Request %s %s failed after %v: %v", ctx.Method, ctx.Path, duration, err)
+				logger.Debug("Request %s %s failed after %v: %s", ctx.Method, ctx.Path, duration, loggableError(isSensitiveRequest(ctx), err))
 			} else {
 				logger.Debug("Request %s %s completed in %v", ctx.Method, ctx.Path, duration)
 			}
@@ -135,120 +123,6 @@ func UserAgentMiddleware(userAgent string) RequestMiddleware {
 			return next(ctx)
 		}
 	}
-}
-
-func ExponentialBackoffRetryMiddleware(maxRetries int, initialDelay time.Duration, logger Logger) RequestMiddleware {
-	const maxDelay = 30 * time.Second
-	const jitterPercent = 0.5
-
-	return func(next RequestHandler) RequestHandler {
-		return func(ctx *RequestContext) error {
-			var lastErr error
-			reqCtx := ctx.Context()
-
-			for attempt := 0; attempt <= maxRetries; attempt++ {
-				if attempt > 0 {
-					// Don't retry once the caller has given up
-					if reqCtx.Err() != nil {
-						return fmt.Errorf("request canceled after %d attempts: %w (last error: %w)", attempt, reqCtx.Err(), lastErr)
-					}
-
-					// Exponential backoff: initialDelay * 2^(attempt-1), capped at 30s
-					baseDelay := float64(initialDelay) * math.Pow(2, float64(attempt-1))
-					cappedDelay := time.Duration(math.Min(baseDelay, float64(maxDelay)))
-
-					// Add ±50% jitter to avoid thundering herd
-					jitter := (cryptoRandFloat64()*2 - 1) * jitterPercent
-					actualDelay := time.Duration(float64(cappedDelay) * (1 + jitter))
-
-					logger.Debug("Retrying request %s %s (attempt %d/%d) after %v",
-						ctx.Method, ctx.Path, attempt+1, maxRetries+1, actualDelay)
-					select {
-					case <-time.After(actualDelay):
-					case <-reqCtx.Done():
-						return fmt.Errorf("request canceled after %d attempts: %w (last error: %w)", attempt, reqCtx.Err(), lastErr)
-					}
-				}
-
-				lastErr = next(ctx)
-				if lastErr == nil {
-					return nil
-				}
-
-				if !shouldRetry(lastErr) {
-					logger.Debug("Request %s %s failed with non-retryable error: %v", ctx.Method, ctx.Path, lastErr)
-					break
-				}
-			}
-
-			return fmt.Errorf("request failed after %d retries: %w", maxRetries, lastErr)
-		}
-	}
-}
-
-// shouldRetry decides if we should retry based on status code - never retry auth/client errors
-func shouldRetry(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		statusCode := apiErr.StatusCode
-
-		switch statusCode {
-		case http.StatusInternalServerError,
-			http.StatusBadGateway,
-			http.StatusServiceUnavailable,
-			http.StatusGatewayTimeout,
-			http.StatusTooManyRequests,
-			http.StatusRequestTimeout:
-			return true
-		case http.StatusBadRequest,
-			http.StatusUnauthorized,
-			http.StatusForbidden,
-			http.StatusNotFound:
-			return false
-		default:
-			if statusCode >= 500 && statusCode < 600 {
-				return true
-			}
-			if statusCode >= 400 && statusCode < 500 {
-				return false
-			}
-		}
-	}
-
-	errStr := strings.ToLower(err.Error())
-
-	nonRetryablePatterns := []string{
-		"authentication",
-		"unauthorized",
-		"forbidden",
-		"not found",
-		"invalid",
-		"bad request",
-	}
-	for _, pattern := range nonRetryablePatterns {
-		if strings.Contains(errStr, pattern) {
-			return false
-		}
-	}
-
-	retryablePatterns := []string{
-		"timeout",
-		"connection",
-		"temporary",
-		"rate limit",
-		"too many requests",
-	}
-	for _, pattern := range retryablePatterns {
-		if strings.Contains(errStr, pattern) {
-			return true
-		}
-	}
-
-	return false
 }
 
 // ErrorHandlingMiddleware sets ctx.Error to an *APIError for non-2xx responses.
@@ -273,9 +147,10 @@ func ResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 				ctx.Request.Method, ctx.Request.Path, ctx.StatusCode, len(ctx.Body))
 
 			if ctx.Error != nil {
-				logger.Debug("Response error: %v", ctx.Error)
+				sensitive := isSensitiveRequest(ctx.Request)
+				logger.Debug("Response error: %s", loggableError(sensitive, ctx.Error))
 				var apiErr *APIError
-				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+				if !sensitive && errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
 					logger.Debug("Response error code: %s", apiErr.Code)
 				}
 			}
@@ -407,6 +282,50 @@ func DebugLoggingMiddleware(logger Logger) RequestMiddleware {
 	}
 }
 
+// sensitivePaths are path fragments whose error text and error code no log line
+// contains: requests or responses on these paths carry credentials, private keys
+// or secret values, and the API may echo them in an error. Calls that only may
+// contain a secret, such as creating a container deployment, are left out on
+// purpose: their validation errors are needed to debug them.
+var sensitivePaths = []string{
+	"/token",
+	"/kubeconfigs",
+	"/secrets",
+	"/file-secrets",
+	"/container-registry-credentials",
+	"/inference/api-keys",
+	"/environment-variables",
+}
+
+func isSensitivePath(path string) bool {
+	return slices.ContainsFunc(sensitivePaths, func(p string) bool { return strings.Contains(path, p) })
+}
+
+// isSensitiveRequest checks the path the middleware chain saw and the path of the request itself.
+func isSensitiveRequest(ctx *RequestContext) bool {
+	return ctx != nil && (isSensitivePath(ctx.Path) || isSensitivePath(requestPath(ctx.Request)))
+}
+
+// requestPath is the URL path of req, or "" when there is none.
+func requestPath(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
+// loggableError renders err for a log line. On a sensitive path only the status is kept.
+func loggableError(sensitive bool, err error) string {
+	if !sensitive {
+		return err.Error()
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("status %d (details omitted)", apiErr.StatusCode)
+	}
+	return "details omitted"
+}
+
 // DebugResponseLoggingMiddleware logs response details with sensitive values redacted.
 func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 	return func(next ResponseHandler) ResponseHandler {
@@ -421,11 +340,17 @@ func DebugResponseLoggingMiddleware(logger Logger) ResponseMiddleware {
 			if ctx.Request != nil {
 				path = ctx.Request.Path
 			}
-			logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
+			sensitive := isSensitiveRequest(ctx.Request)
+			if failed := ctx.StatusCode < 200 || ctx.StatusCode >= 300; sensitive && (failed || ctx.Error != nil) {
+				// The error may echo a secret in a field the redaction list does not know
+				logger.Info("Response Body: [error body omitted]")
+			} else {
+				logger.Info("Response Body: %s", redactDebugBody(ctx.Body, path))
+			}
 			if ctx.Error != nil {
-				logger.Info("Error: %v", ctx.Error)
+				logger.Info("Error: %s", loggableError(sensitive, ctx.Error))
 				var apiErr *APIError
-				if errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
+				if !sensitive && errors.As(ctx.Error, &apiErr) && apiErr.Code != "" {
 					logger.Info("Error code: %s", apiErr.Code)
 				}
 			}

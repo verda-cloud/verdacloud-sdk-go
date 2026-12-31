@@ -748,6 +748,10 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(apiError))
 	})
+	server.SetHandler(http.MethodPost, "/invalid", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(apiError))
+	})
 	server.SetHandler(http.MethodGet, "/response", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Set-Cookie", secret)
 		_, _ = w.Write([]byte(`{"jupyter_token":"` + secret + `","status":"running"}`))
@@ -760,6 +764,24 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 	}
 	AddDetailedDebugLogging(client)
 	if err := client.ContainerDeployments.CreateSecret(context.Background(), &CreateSecretRequest{Name: "test", Value: secret}); err == nil || !strings.Contains(err.Error(), "invalid input") {
+		t.Fatalf("expected API error, got %v", err)
+	}
+	// An error on a path that carries secrets may echo them: the caller gets it, the logs do not
+	secretLogs := strings.Join(logger.lines, "\n")
+	if !strings.Contains(secretLogs, "status 400 (details omitted)") {
+		t.Errorf("expected the status of the failed /secrets call in the logs: %s", secretLogs)
+	}
+	for _, unwanted := range []string{"invalid_request", "invalid input", "missing field"} {
+		if strings.Contains(secretLogs, unwanted) {
+			t.Errorf("error text %q of a /secrets call was logged: %s", unwanted, secretLogs)
+		}
+	}
+
+	invalidReq, err := client.NewRequest(context.Background(), http.MethodPost, "/invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(invalidReq, nil); err == nil || !strings.Contains(err.Error(), "invalid input") {
 		t.Fatalf("expected API error, got %v", err)
 	}
 	for _, want := range []string{"Response error code: invalid_request", "Error code: invalid_request", "invalid input", "missing field"} {
@@ -789,6 +811,61 @@ func TestDebugLoggingRedactsSecretsAndKeepsErrors(t *testing.T) {
 			t.Errorf("expected %q in logs: %s", want, logs)
 		}
 	}
+}
+
+// An error on a path that carries secrets may echo them in any field, or in a body that is not JSON.
+func TestLoggersOmitErrorTextOnSensitivePaths(t *testing.T) {
+	const secret = "SECRET"
+	bodies := []string{`{"message":"` + secret + `"}`, `{"message":"failed","details":"` + secret + `"}`, `{"code":"` + secret + `","message":"failed"}`, secret}
+	run := func(path, body string) string {
+		logger := &recordingLogger{}
+		apiErr := parseAPIError(http.StatusBadRequest, []byte(body))
+		reqCtx := &RequestContext{Method: http.MethodPost, Path: path}
+		_ = LoggingMiddleware(logger)(func(*RequestContext) error { return apiErr })(reqCtx) //nolint:errcheck // only the logs matter
+		for _, middleware := range []ResponseMiddleware{ResponseLoggingMiddleware(logger), DebugResponseLoggingMiddleware(logger)} {
+			respCtx := &ResponseContext{Request: reqCtx, StatusCode: http.StatusBadRequest, Body: []byte(body), Error: apiErr}
+			if err := middleware(func(*ResponseContext) error { return nil })(respCtx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return strings.Join(logger.lines, "\n")
+	}
+
+	for _, path := range []string{
+		"/auth/token", "/clusters/c1/kubeconfigs", "/secrets", "/file-secrets", "/container-registry-credentials",
+		"/inference/api-keys", "/container-deployments/d1/environment-variables",
+	} {
+		for _, body := range bodies {
+			if logs := run(path, body); strings.Contains(logs, secret) || strings.Count(logs, "status 400 (details omitted)") != 3 {
+				t.Errorf("%s with body %s: expected only the status in the logs:\n%s", path, body, logs)
+			}
+		}
+	}
+	for _, body := range bodies {
+		if logs := run("/instances", body); !strings.Contains(logs, secret) {
+			t.Errorf("body %s: other paths keep the error text:\n%s", body, logs)
+		}
+	}
+
+	t.Run("the path of the request itself counts too", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "https://api.test/secrets", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isSensitiveRequest(&RequestContext{Path: "/harmless", Request: req}) {
+			t.Error("expected /secrets to be sensitive")
+		}
+	})
+	t.Run("a cleared error does not reveal the body", func(t *testing.T) {
+		logger := &recordingLogger{}
+		respCtx := &ResponseContext{Request: &RequestContext{Path: "/secrets"}, StatusCode: http.StatusNotFound, Body: []byte(bodies[0])}
+		if err := DebugResponseLoggingMiddleware(logger)(func(*ResponseContext) error { return nil })(respCtx); err != nil {
+			t.Fatal(err)
+		}
+		if logs := strings.Join(logger.lines, "\n"); strings.Contains(logs, secret) {
+			t.Errorf("secret leaked into logs:\n%s", logs)
+		}
+	})
 }
 
 func TestRedactDebugBody(t *testing.T) {

@@ -68,7 +68,7 @@ func deleteRequest[T any](ctx context.Context, client *Client, url string) (T, *
 
 Service methods like `client.Instances.List()` and `client.SSHKeys.Create()` use these internally. This means:
 - Compile-time type checking
-- Consistent middleware application (auth, retries, logging)
+- Consistent middleware application (auth, logging)
 - Thread-safe request isolation
 - Easy to extend for new endpoints
 
@@ -91,7 +91,7 @@ client.Middleware.AddRequestMiddleware(func(next verda.RequestHandler) verda.Req
 })
 ```
 
-Default middleware includes: authentication, JSON content-type, exponential backoff retries, and error handling.
+Default middleware includes: authentication, JSON content-type, user agent, error handling, and logging when a logger is set.
 
 ## Usage
 
@@ -556,7 +556,7 @@ err = client.ManagedKubernetes.Delete(ctx, "FIN-03", "my-cluster")
 
 `Kubeconfig` holds a client private key. The SDK redacts it when a kubeconfig is printed with a valid
 `fmt` verb (malformed directives such as `%w` outside `fmt.Errorf` bypass this; `go vet` reports them)
-and leaves kubeconfig responses out of debug logs. Deleting a kubeconfig does not revoke copies already
+and in debug logs. Deleting a kubeconfig does not revoke copies already
 downloaded; they work until the certificate expires.
 
 ### Inference
@@ -584,8 +584,8 @@ keys, err := client.Inference.ListAPIKeys(ctx) // masked
 err = client.Inference.DeleteAPIKey(ctx, key.ID)
 ```
 
-`CreatedInferenceAPIKey` redacts `Key` when printed with `fmt`, and debug logging skips
-`/inference/api-keys` requests. JSON encoding keeps the key.
+`CreatedInferenceAPIKey` redacts `Key` when printed with `fmt`, and debug logging redacts it in
+`/inference/api-keys` bodies. JSON encoding keeps the key.
 
 ### Other Services
 
@@ -694,7 +694,7 @@ export VERDA_DEBUG=true
 go run main.go
 ```
 
-Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content. `WithDebugLogging(true)` also enables basic request timing logs.
+Both methods log request methods, paths, query parameters, headers, JSON bodies, response status codes, and API error details. Known sensitive fields and authentication headers are redacted; non-JSON bodies and non-replayable request bodies are omitted. Query parameters and error details are logged as provided, including non-JSON error content, except on paths that carry secrets (`/kubeconfigs`, `/secrets`, `/file-secrets`, `/container-registry-credentials`, `/inference/api-keys` and `/environment-variables`), where only the status of an error is logged. Errors of other calls that may contain a secret, such as creating a container deployment with environment values, are logged. `WithDebugLogging(true)` also enables basic request timing logs.
 
 Useful for debugging API issues. In production, leave it off.
 
